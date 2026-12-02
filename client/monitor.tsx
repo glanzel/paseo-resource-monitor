@@ -81,12 +81,15 @@ type KillTarget = {
 
 type KillDialogState = {
   hostKey: string;
+  hostLabel: string;
   title: string;
   targets: KillTarget[];
+  scope: "leftovers" | "tree";
 };
 
 type KillResult = {
   requested: number;
+  checkedPids: number[];
   remaining: number[];
   error: string | null;
 };
@@ -161,9 +164,15 @@ export function MonitorScreen({
     processes: instance.processes,
   });
 
-  const openKillDialog = (hostKey: string, title: string, targets: KillTarget[]) => {
+  const openKillDialog = (
+    hostKey: string,
+    hostLabel: string,
+    title: string,
+    targets: KillTarget[],
+    scope: "leftovers" | "tree",
+  ) => {
     if (targets.length === 0) return;
-    setKillDialog({ hostKey, title, targets });
+    setKillDialog({ hostKey, hostLabel, title, targets, scope });
     setSelectedTargets(new Set(targets.map((target) => target.key)));
     setKillResult(null);
     setKillError(null);
@@ -178,11 +187,17 @@ export function MonitorScreen({
       .flatMap((section) => section.instances)
       .filter((instance) => instance.agentId.includes(":leftover:"))
       .map(toTarget);
-    openKillDialog(host.key, `Leftovers · ${host.label}`, targets);
+    openKillDialog(host.key, host.label, `Leftovers · ${host.label}`, targets, "leftovers");
   };
 
   const openTreeKill = (instance: MonitorSnapshot["instances"][number]) =>
-    openKillDialog(instance.hostKey, `Prozesse beenden · ${instance.name}`, [toTarget(instance)]);
+    openKillDialog(
+      instance.hostKey,
+      instance.hostLabel,
+      `Prozesse beenden · ${instance.name}`,
+      [toTarget(instance)],
+      "tree",
+    );
 
   const toggleTarget = (key: string) => {
     setSelectedTargets((previous) => {
@@ -217,14 +232,57 @@ export function MonitorScreen({
       }
       setKillResult({
         requested: pids.length,
+        checkedPids: pids,
         remaining: pids.filter((pid) => alivePids.has(pid)),
         error: result.ok ? null : result.error,
       });
+      if (killDialog.scope === "leftovers") {
+        const newTargets = (refreshed.data?.instances ?? [])
+          .filter(
+            (instance) =>
+              instance.hostKey === killDialog.hostKey && instance.agentId.includes(":leftover:"),
+          )
+          .map(toTarget);
+        setKillDialog({
+          ...killDialog,
+          title: `Leftovers · ${killDialog.hostLabel}`,
+          targets: newTargets,
+        });
+        setSelectedTargets(new Set(newTargets.map((target) => target.key)));
+      }
     } catch (error) {
       setKillError(error instanceof Error ? error.message : String(error));
     } finally {
       setKilling(false);
     }
+  };
+
+  const refreshKillDialog = async () => {
+    if (!killDialog || killing) return;
+    const refreshed = await query.refetch();
+    const instances = refreshed.data?.instances ?? [];
+    if (killDialog.scope === "leftovers") {
+      const newTargets = instances
+        .filter(
+          (instance) =>
+            instance.hostKey === killDialog.hostKey && instance.agentId.includes(":leftover:"),
+        )
+        .map(toTarget);
+      setKillDialog({
+        ...killDialog,
+        title: `Leftovers · ${killDialog.hostLabel}`,
+        targets: newTargets,
+      });
+      setSelectedTargets(new Set(newTargets.map((target) => target.key)));
+    } else {
+      const key = killDialog.targets[0]?.key;
+      const next = key ? instances.find((instance) => instance.agentId === key) : undefined;
+      const newTargets = next ? [toTarget(next)] : [];
+      setKillDialog({ ...killDialog, targets: newTargets });
+      setSelectedTargets(new Set(newTargets.map((target) => target.key)));
+    }
+    setKillResult(null);
+    setKillError(null);
   };
 
   const styles = useMemo(
@@ -524,6 +582,7 @@ export function MonitorScreen({
   const dialogSelectedMemory = dialogSelected.reduce((sum, target) => sum + target.memory, 0);
   const dialogSelectedPids = dialogSelected.reduce((sum, target) => sum + target.pids.length, 0);
   const dialogTotalMemory = dialogTargets.reduce((sum, target) => sum + target.memory, 0);
+  const dialogTotalProcesses = dialogTargets.reduce((sum, target) => sum + target.processCount, 0);
   const bucketColor = (bucket: string) =>
     bucket === "opencode"
       ? theme.colors.statusSuccess
@@ -827,7 +886,7 @@ export function MonitorScreen({
                   {killDialog.title}
                 </Text>
                 <Text style={styles.dialogMeta}>
-                  {`${dialogTargets.length} Bäume · ${formatBytes(dialogTotalMemory)} · ausgewählt ${dialogSelected.length} (${formatBytes(dialogSelectedMemory)})`}
+                  {`${dialogTargets.length} Bäume · ${dialogTotalProcesses} Prozesse · ${formatBytes(dialogTotalMemory)} · ausgewählt ${dialogSelected.length} (${formatBytes(dialogSelectedMemory)})`}
                 </Text>
               </View>
               <Pressable
@@ -842,9 +901,13 @@ export function MonitorScreen({
             <ScrollView style={styles.targetList}>
               {dialogTargets.map((target) => {
                 const selected = selectedTargets.has(target.key);
-                const remaining = killResult
-                  ? target.pids.filter((pid) => killResult.remaining.includes(pid)).length
-                  : null;
+                const checkedPids = killResult
+                  ? target.pids.filter((pid) => killResult.checkedPids.includes(pid))
+                  : [];
+                const remaining =
+                  checkedPids.length > 0
+                    ? checkedPids.filter((pid) => killResult!.remaining.includes(pid)).length
+                    : null;
                 return (
                   <Pressable
                     key={target.key}
@@ -871,7 +934,7 @@ export function MonitorScreen({
                         <Text style={remaining === 0 ? styles.targetDone : styles.targetAlive}>
                           {remaining === 0
                             ? "beendet"
-                            : `${remaining} von ${target.processCount} noch aktiv`}
+                            : `${remaining} von ${checkedPids.length} noch aktiv`}
                         </Text>
                       ) : null}
                     </View>
@@ -890,6 +953,13 @@ export function MonitorScreen({
               </Text>
             ) : null}
             <View style={styles.dialogActions}>
+              <Pressable
+                style={styles.dialogCancel}
+                disabled={killing}
+                onPress={() => void refreshKillDialog()}
+              >
+                <Text style={styles.dialogCancelText}>Aktualisieren</Text>
+              </Pressable>
               <Pressable
                 style={styles.dialogCancel}
                 disabled={killing}

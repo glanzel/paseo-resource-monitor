@@ -352,6 +352,7 @@ const HOST_ROLES: Record<string, { title: string; order: number; bucket: Bucket 
   "paseo-supervisor": { title: "Paseo supervisor", order: 70, bucket: "paseo-daemon" },
   "paseo-daemon": { title: "Paseo daemon", order: 80, bucket: "paseo-daemon" },
   "paseo-terminal": { title: "Paseo terminal", order: 90, bucket: "paseo-daemon" },
+  "paseo-maintenance": { title: "Paseo maintenance", order: 95, bucket: "paseo-daemon" },
   "paseo-plugins": { title: "Paseo plugin host", order: 100, bucket: "paseo-daemon" },
   "opencode-server": { title: "opencode server", order: 110, bucket: "opencode" },
   "opencode": { title: "opencode processes", order: 120, bucket: "opencode" },
@@ -382,6 +383,14 @@ function classifyHostRole(proc: RawProcess): string | null {
     cmd.includes("paseo helper") ||
     (cmd.includes("paseo") && cmd.includes("--type="));
 
+  // Paseo's cleanup/reaper services run under s6 inside the remote container.
+  if (
+    cmd.includes("paseo-cleanup") ||
+    cmd.includes("paseo-reaper") ||
+    cmd.includes("s6-supervise paseo")
+  ) {
+    return "paseo-maintenance";
+  }
   // Paseo's terminal/plugin workers are plain Node processes on some hosts.
   if (cmd.includes("terminal-worker.mjs") || cmd.includes("terminal-worker-process.js")) return "paseo-terminal";
   if (cmd.includes("plugin-process.js") && cmd.includes("getpaseo")) return "paseo-plugins";
@@ -513,14 +522,41 @@ export function buildInstances(processes: RawProcess[], host: HostInfo): AgentCl
 
   // Paseo / opencode / ocserve host processes themselves. Their unclassified
   // children are not folded in: they show up as subprocesses below.
-  const roleGroups = new Map<string, AgentCliInstance>();
+  const roleByPid = new Map<number, string>();
   for (const proc of processes) {
     if (assigned.has(proc.pid)) continue;
     const role = classifyHostRole(proc);
-    if (!role) continue;
+    if (role) roleByPid.set(proc.pid, role);
+  }
+
+  // The s6-spawned cleanup/reaper services have their own shell and sleep
+  // children. Fold those descendants into the maintenance role; otherwise they
+  // look like orphaned leftovers and would be offered for killing.
+  const maintenanceCache = new Map<number, boolean>();
+  const isMaintenanceDescendant = (proc: RawProcess, seen = new Set<number>()): boolean => {
+    const cached = maintenanceCache.get(proc.pid);
+    if (cached !== undefined) return cached;
+    if (seen.has(proc.pid)) return false;
+    seen.add(proc.pid);
+    const parent = processByPid.get(proc.ppid);
+    const result = parent
+      ? roleByPid.get(parent.pid) === "paseo-maintenance" || isMaintenanceDescendant(parent, seen)
+      : false;
+    maintenanceCache.set(proc.pid, result);
+    return result;
+  };
+  for (const proc of processes) {
+    if (assigned.has(proc.pid) || roleByPid.has(proc.pid)) continue;
+    if (isMaintenanceDescendant(proc)) roleByPid.set(proc.pid, "paseo-maintenance");
+  }
+
+  const roleGroups = new Map<string, AgentCliInstance>();
+  for (const [pid, role] of roleByPid) {
+    const proc = processByPid.get(pid);
+    if (!proc) continue;
     const bucket = HOST_ROLES[role].bucket;
-    assigned.add(proc.pid);
-    assignedBucket.set(proc.pid, bucket);
+    assigned.add(pid);
+    assignedBucket.set(pid, bucket);
     let instance = roleGroups.get(role);
     if (!instance) {
       instance = emptyInstance(host, bucket, `host:${host.key}:${role}`, proc);
