@@ -1,22 +1,15 @@
-import type {
-  PluginClientContext,
-  PluginPopoverProps,
-  PluginSidebarItemProps,
-} from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
-import { Text } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Modal, Text, View } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
-function MonitorPopover({ theme, layout, close }: PluginPopoverProps) {
-  return <MonitorScreen theme={theme} layout={layout} dense popover onClose={close} />;
-}
-
-function MonitorItem({ openPopover, theme }: PluginSidebarItemProps) {
+function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
   const paseo = usePaseo();
+  const [open, setOpen] = useState(false);
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
     queryKey: MONITOR_QUERY_KEY,
@@ -125,16 +118,32 @@ function MonitorItem({ openPopover, theme }: PluginSidebarItemProps) {
         ? theme.colors.statusWarning
         : theme.colors.foregroundMuted;
   return (
-    <SidebarRow
-      icon="Activity"
-      label="Speicherlast"
-      trailing={
-        <Text style={{ color: summaryColor, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-          {summary}
-        </Text>
-      }
-      onPress={() => openPopover(MonitorPopover)}
-    />
+    <>
+      <SidebarRow
+        icon="Activity"
+        label="Speicherlast"
+        trailing={
+          <Text style={{ color: summaryColor, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+            {summary}
+          </Text>
+        }
+        onPress={() => setOpen(true)}
+      />
+      <Modal
+        visible={open}
+        animationType="fade"
+        onRequestClose={() => setOpen(false)}
+      >
+        <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+          <MonitorScreen
+            theme={theme}
+            layout={layout}
+            dense
+            onClose={() => setOpen(false)}
+          />
+        </View>
+      </Modal>
+    </>
   );
 }
 
