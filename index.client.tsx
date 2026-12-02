@@ -1,6 +1,7 @@
 import type {
   PluginClientContext,
   PluginSidebarItemProps,
+  PluginSidebarViewProps,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
@@ -15,6 +16,10 @@ let pluginClient: PluginClientContext | null = null;
 
 function MonitorPanel({ theme, layout, navigation }: PluginWorkspacePanelProps) {
   return <MonitorScreen theme={theme} layout={layout} navigation={navigation} dense />;
+}
+
+function MonitorSidebarView({ theme, layout }: PluginSidebarViewProps) {
+  return <MonitorScreen theme={theme} layout={layout} dense />;
 }
 
 function MonitorItem({ theme }: PluginSidebarItemProps) {
@@ -169,6 +174,16 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     Component: MonitorPanel,
   });
+  // Sidebar views replace the project list and are global across hosts. They
+  // were added after Paseo 0.17, so older runtimes simply do not offer this.
+  if (typeof client.addSidebarView === "function") {
+    client.addSidebarView({
+      id: "monitor-sidebar",
+      title: "Speicherlast",
+      description: "Prozess- und Speicherübersicht für lokale und verbundene Paseo-Hosts",
+      Component: MonitorSidebarView,
+    });
+  }
   client.addSidebarFooterItem({ id: "monitor", title: "Speicherlast", Component: MonitorItem });
   client.addCommandCenterItem({
     id: "open-monitor-panel",
