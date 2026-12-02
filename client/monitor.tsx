@@ -505,7 +505,7 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
                         <Text style={styles.wsName} numberOfLines={1}>
                           {section.title}
                         </Text>
-                        <Text style={styles.groupMeta}>{section.instances.length}</Text>
+                        <Text style={styles.groupMeta}>{section.instances.length}×</Text>
                         <Text style={styles.groupMem}>{formatBytes(section.rssBytes)}</Text>
                       </View>
                       <View style={styles.sectionBarTrack}>
