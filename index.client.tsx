@@ -11,11 +11,13 @@ import { Text } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
+let pluginClient: PluginClientContext | null = null;
+
 function MonitorPanel({ theme, layout, navigation }: PluginWorkspacePanelProps) {
   return <MonitorScreen theme={theme} layout={layout} navigation={navigation} dense />;
 }
 
-function MonitorItem({ openScreen, theme }: PluginSidebarItemProps) {
+function MonitorItem({ theme }: PluginSidebarItemProps) {
   const paseo = usePaseo();
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
@@ -124,6 +126,25 @@ function MonitorItem({ openScreen, theme }: PluginSidebarItemProps) {
       : commitRatio != null && commitRatio >= 0.75
         ? theme.colors.statusWarning
         : theme.colors.foregroundMuted;
+  const openMonitor = async () => {
+    try {
+      const workspaces = await paseo.workspaces.list();
+      const workspace = [...workspaces.entries].sort((a, b) =>
+        (b.activityAt ?? "").localeCompare(a.activityAt ?? ""),
+      )[0];
+      if (workspace && pluginClient) {
+        pluginClient.openPanel("monitor-panel", {
+          workspaceId: workspace.id,
+          location: "explorer",
+        });
+        return;
+      }
+      console.error("Speicherlast: no workspace available for the Explorer panel");
+    } catch (error) {
+      console.error("Speicherlast could not open the Explorer panel", error);
+    }
+  };
+
   return (
     <SidebarRow
       icon="Activity"
@@ -133,13 +154,13 @@ function MonitorItem({ openScreen, theme }: PluginSidebarItemProps) {
           {summary}
         </Text>
       }
-      onPress={() => openScreen({ screenId: "monitor" })}
+      onPress={() => void openMonitor()}
     />
   );
 }
 
 export default function contribute(client: PluginClientContext) {
-  client.addScreen({ id: "monitor", title: "Agent processes", Component: MonitorScreen });
+  pluginClient = client;
   client.addWorkspacePanel({
     id: "monitor-panel",
     title: "Speicherlast",
@@ -159,15 +180,7 @@ export default function contribute(client: PluginClientContext) {
       openPanel("monitor-panel", { location: "explorer" });
     },
   });
-  client.addCommandCenterItem({
-    id: "open-monitor",
-    title: "Open Agent process monitor",
-    icon: "Activity",
-    keywords: ["agent", "devin", "claude", "codex", "process", "memory", "monitor", "cli"],
-    context: "global",
-    onSelect({ openScreen }) {
-      openScreen({ screenId: "monitor" });
-    },
-  });
-  return () => {};
+  return () => {
+    pluginClient = null;
+  };
 }
