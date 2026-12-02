@@ -615,8 +615,9 @@ export function buildInstances(processes: RawProcess[], host: HostInfo): AgentCl
   }
   for (const instance of treeGroups.values()) {
     finalizeInstance(instance);
-    // Keep the subprocess list readable: tiny trees are not worth a row.
-    if (instance.totalRssBytes < 8 * 1024 * 1024) continue;
+    // Keep the subprocess list readable: tiny trees are not worth a row, but
+    // leftovers should always be visible so they can be cleaned up.
+    if (instance.totalRssBytes < 8 * 1024 * 1024 && !instance.agentId.includes(":leftover:")) continue;
     instances.push(instance);
   }
 
@@ -652,6 +653,17 @@ async function readLinuxSystemCommit(): Promise<SystemCommit | null> {
 export interface AgentCliScan {
   instances: AgentCliInstance[];
   systemCommit: SystemCommit | null;
+}
+
+/** PIDs that belong to a subprocess or leftover tree and may be terminated. */
+export function collectTreePids(instances: AgentCliInstance[], leftoverOnly = false): number[] {
+  const pids = new Set<number>();
+  for (const instance of instances) {
+    if (!instance.agentId.includes(":sub:") && !instance.agentId.includes(":leftover:")) continue;
+    if (leftoverOnly && !instance.agentId.includes(":leftover:")) continue;
+    for (const proc of instance.processes) pids.add(proc.pid);
+  }
+  return [...pids];
 }
 
 export async function listAgentCliInstances(

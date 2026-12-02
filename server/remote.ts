@@ -1,5 +1,5 @@
 import { inflateSync } from "node:zlib";
-import { buildInstances, type AgentCliInstance, type RawProcess } from "./processes";
+import { buildInstances, collectTreePids, type AgentCliInstance, type RawProcess } from "./processes";
 
 // Remote monitoring goes through Paseo's own connected hosts. The plugin gets
 // the managing daemon's Paseo API, which exposes `hosts`; `hosts.client()`
@@ -228,4 +228,62 @@ export async function listRemoteHostInstances(paseo: unknown): Promise<AgentCliI
     }),
   );
   return results.flatMap((instances) => instances ?? []);
+}
+
+export async function killRemoteHostProcesses(
+  paseo: unknown,
+  hostKey: string,
+  pids: number[],
+): Promise<{ ok: boolean; killed: number; error: string | null }> {
+  const hosts = (paseo as { hosts?: HostsApi } | null)?.hosts;
+  if (!hosts) return { ok: false, killed: 0, error: "Paseo host API is not available" };
+  let directory: HostDirectory;
+  try {
+    directory = await hosts.list();
+  } catch (error) {
+    return { ok: false, killed: 0, error: error instanceof Error ? error.message : String(error) };
+  }
+  const host = directory.hosts.find(
+    (entry) => entry.serverId === hostKey && entry.enabled && entry.status === "online",
+  );
+  if (!host) return { ok: false, killed: 0, error: "Host is not online" };
+
+  const cached = cache.get(hostKey);
+  let instances = cached && Date.now() - cached.at < 5_000 ? cached.instances : null;
+  if (!instances) {
+    try {
+      instances = await scanHost(hosts, host);
+    } catch (error) {
+      return { ok: false, killed: 0, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  const allowed = new Set(collectTreePids(instances ?? []));
+  const targets = [...new Set(pids)].filter((pid) => allowed.has(pid));
+  if (targets.length === 0) {
+    return { ok: false, killed: 0, error: "No killable processes found" };
+  }
+
+  const client = await hosts.client(hostKey);
+  let handle: RemoteTerminalHandle | null = null;
+  try {
+    const workspaces = await client.workspaces.list();
+    const workspace = workspaces.entries[0];
+    if (!workspace) return { ok: false, killed: 0, error: "Host has no workspace" };
+    handle = await client.terminals.create({
+      workspaceId: workspace.id,
+      name: "agent-cli-monitor-kill",
+      command: "sh",
+      args: ["-c", `kill -TERM ${targets.join(" ")}; sleep 1`],
+    });
+    await sleep(800);
+    await handle.kill().catch(() => {});
+    handle = null;
+    cache.delete(hostKey);
+    return { ok: true, killed: targets.length, error: null };
+  } catch (error) {
+    return { ok: false, killed: 0, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    if (handle) await handle.kill().catch(() => {});
+    await client.dispose().catch(() => {});
+  }
 }

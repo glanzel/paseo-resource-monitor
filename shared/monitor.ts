@@ -80,3 +80,16 @@ export const monitorCloseAgent = defineRpc({
     error: z.string().nullable(),
   }),
 });
+
+export const monitorKillProcesses = defineRpc({
+  name: "monitor.kill_processes",
+  input: z.object({
+    hostKey: z.string(),
+    pids: z.array(z.number().int().positive()),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    killed: z.number(),
+    error: z.string().nullable(),
+  }),
+});

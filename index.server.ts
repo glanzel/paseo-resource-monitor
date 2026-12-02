@@ -1,9 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { listAgentSessions, resolveAgentSummary, type AgentSessionSummary } from "./server/agents";
 import { callAgentMcpTool, readAgentMcpEndpoint } from "./server/mcp";
-import { listAgentCliInstances } from "./server/processes";
-import { listRemoteHostInstances } from "./server/remote";
-import { monitorCloseAgent, monitorSnapshot } from "./shared/monitor";
+import { collectTreePids, listAgentCliInstances } from "./server/processes";
+import { killRemoteHostProcesses, listRemoteHostInstances } from "./server/remote";
+import { monitorCloseAgent, monitorKillProcesses, monitorSnapshot } from "./shared/monitor";
 
 // Raw MCP failures are opaque; map the common ones to actionable guidance.
 function describeCloseError(raw: string): string {
@@ -117,6 +117,39 @@ export default function contribute(server: PluginServerContext) {
       ok: false,
       error: messages.join("; ") || "No calling agent available",
     };
+  });
+
+  server.handle(monitorKillProcesses, async ({ hostKey, pids }, { paseo }) => {
+    const requested = [...new Set(pids)].filter((pid) => Number.isInteger(pid) && pid > 1);
+    if (requested.length === 0) {
+      return { ok: false, killed: 0, error: "Keine Prozesse ausgewählt" };
+    }
+    if (hostKey === "local") {
+      const { instances } = await listAgentCliInstances();
+      const allowed = new Set(collectTreePids(instances));
+      const targets = requested.filter((pid) => allowed.has(pid));
+      if (targets.length === 0) {
+        return { ok: false, killed: 0, error: "Keine beendbaren Prozesse gefunden" };
+      }
+      let killed = 0;
+      const failures: string[] = [];
+      for (const pid of targets) {
+        try {
+          process.kill(pid, "SIGTERM");
+          killed += 1;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+            failures.push(`${pid}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+      return {
+        ok: killed > 0,
+        killed,
+        error: failures.length > 0 ? failures.join("; ") : null,
+      };
+    }
+    return killRemoteHostProcesses(paseo, hostKey, requested);
   });
   return () => {};
 }
