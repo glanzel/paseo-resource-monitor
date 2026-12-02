@@ -170,6 +170,27 @@ export default function contribute(client: PluginClientContext) {
     Component: MonitorPanel,
   });
   client.addSidebarFooterItem({ id: "monitor", title: "Speicherlast", Component: MonitorItem });
+  // Workspace panels are stored per workspace by Paseo. Open the Explorer tab
+  // in every (non-archived) workspace once so the column is available everywhere,
+  // not only in the workspace where it was opened the first time. Open oldest
+  // first and the most recently active workspace last, so a focus change lands
+  // on the workspace the user is most likely in.
+  void (async () => {
+    try {
+      const workspaces = await client.paseo.workspaces.list();
+      const openable = workspaces.entries
+        .filter((workspace) => !workspace.archivingAt)
+        .sort((a, b) => (a.activityAt ?? "").localeCompare(b.activityAt ?? ""));
+      for (const workspace of openable) {
+        client.openPanel("monitor-panel", {
+          workspaceId: workspace.id,
+          location: "explorer",
+        });
+      }
+    } catch (error) {
+      console.error("Speicherlast: could not open the Explorer panel for every workspace", error);
+    }
+  })();
   client.addCommandCenterItem({
     id: "open-monitor-panel",
     title: "Speicherlast im Explorer öffnen",
