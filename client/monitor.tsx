@@ -361,7 +361,8 @@ export function MonitorScreen({
       sectionBarTrack: { height: 3, borderRadius: 999, backgroundColor: theme.colors.surface2, overflow: "hidden" as const },
       sectionBarFill: { height: 3, borderRadius: 999 },
       instanceBlock: { paddingVertical: compact ? 5 : 6, paddingLeft: 12, gap: 2 },
-      titleBlock: { gap: 1 },
+      titleRow: { flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 8 },
+      titleBlock: { flex: 1, minWidth: 0, gap: 1 },
       name: { color: theme.colors.foreground, fontSize: compact ? 12 : 13, fontWeight: "500" as const },
       nameLink: { color: theme.colors.accent, fontSize: compact ? 12 : 13, fontWeight: "500" as const },
       metricsRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
@@ -788,22 +789,19 @@ export function MonitorScreen({
                 );
                 return (
                   <View key={instance.agentId} style={styles.instanceBlock}>
-                    {canOpenAgent ? (
-                      <Pressable
-                        accessibilityRole="link"
-                        accessibilityLabel={`Open agent ${agentLabel}`}
-                        style={styles.titleBlock}
-                        onPress={() => navigation?.openAgent?.({ agentId: instance.agentId })}
-                      >
-                        {sessionTitle}
-                      </Pressable>
-                    ) : (
-                      <View style={styles.titleBlock}>{sessionTitle}</View>
-                    )}
-                    <View style={styles.metricsRow}>
-                      <Text style={styles.meta} numberOfLines={1}>
-                        {metaParts.join(" · ")}
-                      </Text>
+                    <View style={styles.titleRow}>
+                      {canOpenAgent ? (
+                        <Pressable
+                          accessibilityRole="link"
+                          accessibilityLabel={`Open agent ${agentLabel}`}
+                          style={styles.titleBlock}
+                          onPress={() => navigation?.openAgent?.({ agentId: instance.agentId })}
+                        >
+                          {sessionTitle}
+                        </Pressable>
+                      ) : (
+                        <View style={styles.titleBlock}>{sessionTitle}</View>
+                      )}
                       <Text style={styles.mem}>
                         {instance.totalPrivateBytes != null ? (
                           <>
@@ -813,6 +811,11 @@ export function MonitorScreen({
                         ) : (
                           `${formatMb(instance.totalRssBytes)} MB`
                         )}
+                      </Text>
+                    </View>
+                    <View style={styles.metricsRow}>
+                      <Text style={styles.meta} numberOfLines={1}>
+                        {metaParts.join(" · ")}
                       </Text>
                       {isLeftover ? (
                         <Text style={styles.idleBadge}>leftover</Text>
