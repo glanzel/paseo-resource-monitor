@@ -2,33 +2,40 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { listAgentSessions, resolveAgentSummary, type AgentSessionSummary } from "./server/agents";
 import { callAgentMcpTool, readAgentMcpEndpoint } from "./server/mcp";
 import { listAgentCliInstances } from "./server/processes";
+import { listRemoteHostInstances } from "./server/remote";
 import { monitorCloseAgent, monitorSnapshot } from "./shared/monitor";
 
 // Raw MCP failures are opaque; map the common ones to actionable guidance.
 function describeCloseError(raw: string): string {
   if (/401|403|unauthorized|forbidden|invalid.*(token|credential)|bearer/i.test(raw)) {
-    return "调用凭证已失效(daemon 重启后常见),请先在 Paseo 里重新打开该 agent 再试";
+    return "The calling credential has expired (common after a daemon restart). Reopen the agent in Paseo and try again.";
   }
   if (/ECONNREFUSED|fetch failed|ENOTFOUND/i.test(raw)) {
-    return "无法连接 daemon,请确认它仍在运行";
+    return "Could not reach the daemon; make sure it is still running.";
   }
   if (/timeout|ETIMEDOUT|aborted/i.test(raw)) {
-    return "调用超时,agent 可能无响应";
+    return "Call timed out; the agent may be unresponsive.";
   }
   return raw;
 }
 
 export default function contribute(server: PluginServerContext) {
   server.handle(monitorSnapshot, async (_input, { paseo }) => {
-    const [{ instances, systemCommit }, agents] = await Promise.all([
+    const [{ instances: localInstances, systemCommit }, agents, remoteInstances] = await Promise.all([
       listAgentCliInstances(),
       listAgentSessions(paseo),
+      listRemoteHostInstances(paseo),
     ]);
+    const instances = [...localInstances, ...remoteInstances];
     const agentById = new Map<string, AgentSessionSummary>(
       (agents?.items ?? []).map((item) => [item.id, item]),
     );
     await Promise.all(
       instances.map(async (instance) => {
+        if (instance.kind !== "agent" || instance.hostKey !== "local") {
+          instance.agent = null;
+          return;
+        }
         let agent = agentById.get(instance.agentId) ?? null;
         if (!agent) {
           agent = await resolveAgentSummary(instance.agentId);
@@ -61,24 +68,34 @@ export default function contribute(server: PluginServerContext) {
       listAgentSessions(paseo),
       listAgentCliInstances(),
     ]);
-    // Closing an agent that already exited is a daemon no-op: the call reports
-    // success while the leftover descendants keep running. Refuse with an
-    // actionable message instead of pretending the row was reclaimed.
-    const target = agents?.items.find((item) => item.id === agentId);
-    if (target?.status === "closed") {
-      return {
-        ok: false,
-        error: "该 agent 运行时已关闭,行内进程是继承环境标记的独立/残留进程,请用对应服务管理器停止",
-      };
+    const target = liveInstances.instances.find((instance) => instance.agentId === agentId);
+    const targetAgent =
+      (agents?.items ?? []).find((item) => item.id === agentId) ?? (await resolveAgentSummary(agentId));
+    // A closed or archived agent has no runtime left to close, but it can still
+    // own leftover processes (e.g. a Playwright/Chrome tree). Kill those
+    // directly instead of asking the daemon to close an agent that is gone.
+    if (target && (targetAgent == null || targetAgent.status === "closed" || targetAgent.archivedAt != null)) {
+      let killed = 0;
+      const failures: string[] = [];
+      for (const proc of target.processes) {
+        try {
+          process.kill(proc.pid, "SIGTERM");
+          killed += 1;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+            failures.push(`${proc.pid}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+      return killed > 0
+        ? { ok: true, error: null }
+        : { ok: false, error: failures.join("; ") || "No leftover processes found" };
     }
     // The caller must be currently loaded by the daemon — agents owning a live
     // CLI process provably are. Try them first, then the target itself (also
     // loaded whenever it has a process), then the rest as a fallback sweep.
     const liveIds = new Set(
-      liveInstances.instances
-        .filter((i) => i.provider)
-        .map((i) => i.agentId)
-        .filter((id): id is string => !!id),
+      liveInstances.instances.map((i) => i.agentId).filter((id): id is string => !!id),
     );
     const candidates = (agents?.items ?? [])
       .slice()
@@ -98,7 +115,7 @@ export default function contribute(server: PluginServerContext) {
     const messages = [...new Set(errors.map(describeCloseError))];
     return {
       ok: false,
-      error: messages.join("; ") || "没有可用的调用方 agent",
+      error: messages.join("; ") || "No calling agent available",
     };
   });
   return () => {};

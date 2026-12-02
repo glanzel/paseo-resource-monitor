@@ -7,8 +7,15 @@ import { monitorCloseAgent, monitorSnapshot, type MonitorSnapshot } from "../sha
 
 export const MONITOR_QUERY_KEY = ["agent-cli-monitor.snapshot"];
 
-// Rows are about finding the heavy hitters, not listing every process.
-const TOP_PROCESSES = 6;
+// Keep rows compact enough that the whole overview fits on one page.
+const TOP_PROCESSES = 3;
+
+// Below this size the child-process breakdown is more noise than signal, and
+// single-process rows would just repeat their own name.
+const SUBPROCESS_MIN_BYTES = 150 * 1048576;
+
+// Tiny helper processes are not worth a line in the breakdown.
+const PROCESS_MIN_BYTES = 8 * 1048576;
 
 // Idle rows past this threshold (and not running) are flagged as safe to close.
 const IDLE_CLOSE_HOURS = 12;
@@ -45,11 +52,11 @@ function formatLastUsed(iso: string): string | null {
   const ms = Date.now() - new Date(iso).getTime();
   if (Number.isNaN(ms) || ms < 0) return null;
   const minutes = Math.floor(ms / 60000);
-  if (minutes < 1) return "刚刚";
-  if (minutes < 60) return `${minutes} 分钟前`;
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours} 小时前`;
-  return `${Math.floor(hours / 24)} 天前`;
+  if (hours < 48) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
 }
 
 export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) {
@@ -64,7 +71,6 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
   const compact = layout.compact;
   const [closingAgentId, setClosingAgentId] = useState<string | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
-  const [showClosed, setShowClosed] = useState(false);
   const pollTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
   useEffect(
     () => () => {
@@ -93,7 +99,7 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
     setCloseError(null);
     void closeAgent({ agentId })
       .then((res) => {
-        if (!res.ok) setCloseError(res.error ?? "关闭失败");
+        if (!res.ok) setCloseError(res.error ?? "Close failed");
         void query.refetch();
         pollClosed(agentId);
       })
@@ -112,14 +118,24 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
       statValue: { color: theme.colors.foreground, fontSize: compact ? 28 : 36, fontVariant: ["tabular-nums" as const] },
       statLabel: { color: theme.colors.foregroundMuted, fontSize: compact ? 12 : 13 },
       sectionTitle: { color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 4 },
-      sectionRow: {
+      hostBlock: { paddingTop: compact ? 14 : 18 },
+      hostHeader: {
         flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "space-between" as const,
-        gap: 12,
+        alignItems: "baseline" as const,
+        gap: 8,
+        paddingBottom: 4,
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
       },
-      sectionToggle: { color: theme.colors.accent, fontSize: 12 },
-      groupBlock: { paddingTop: compact ? 10 : 14 },
+      hostTitle: {
+        color: theme.colors.foreground,
+        fontSize: compact ? 17 : 19,
+        fontWeight: "700" as const,
+        flexShrink: 1,
+      },
+      hostMeta: { color: theme.colors.foregroundMuted, fontSize: 11, marginBottom: 2 },
+      chevron: { color: theme.colors.foregroundMuted, fontSize: 12, width: 14 },
+      groupBlock: { paddingTop: compact ? 6 : 8, paddingLeft: 4 },
       groupHeader: {
         gap: 2,
         paddingBottom: 5,
@@ -196,99 +212,94 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
         .join(" · ")
     : null;
 
-  // Only provider trees (marked processes spawned by the daemon) count as the
-  // agent's runtime; inherited-marker and exited instances are leftovers and
-  // stay out of the default view and its totals. The toggle brings them back.
-  const allInstances = useMemo(() => data?.instances ?? [], [data]);
-  const visibleInstances = useMemo(
-    () =>
-      allInstances.filter(
-        (item) => showClosed || (item.provider !== false && item.agent?.status !== "closed"),
-      ),
-    [allInstances, showClosed],
-  );
-  const hiddenCount = allInstances.length - visibleInstances.length;
-  const visibleTotals = useMemo(() => {
-    const anyPrivate = visibleInstances.some((item) => item.totalPrivateBytes != null);
-    return {
-      rssBytes: visibleInstances.reduce((sum, item) => sum + item.totalRssBytes, 0),
-      privateBytes: anyPrivate
-        ? visibleInstances.reduce((sum, item) => sum + (item.totalPrivateBytes ?? 0), 0)
-        : null,
-    };
-  }, [visibleInstances]);
-
-  // Group instances by workspace, the parent level in Paseo's sidebar, and
-  // total each group. Groups and their rows both follow commit usage so the
-  // heaviest workspace stays on top.
+  // Main order is by instance (host). Inside a host the four sections are
+  // Paseo UI, Paseo daemon, opencode and ocserve. Sections are collapsible so
+  // the whole overview fits on one page.
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const groups = useMemo(() => {
     type Instances = MonitorSnapshot["instances"];
-    const byWorkspace = new Map<
-      string,
-      {
-        key: string;
-        workspaceId: string | null;
-        title: string;
-        instances: Instances;
-        rssBytes: number;
-        privateBytes: number | null;
-        lastUserMessageAt: string | null;
-        lastActivityAt: string | null;
+    type Section = {
+      bucket: string;
+      title: string;
+      instances: Instances;
+      rssBytes: number;
+      privateBytes: number | null;
+    };
+    type Host = {
+      key: string;
+      label: string;
+      sections: Map<string, Section>;
+      rssBytes: number;
+      privateBytes: number | null;
+      instanceCount: number;
+    };
+    const byHost = new Map<string, Host>();
+    for (const instance of data?.instances ?? []) {
+      let host = byHost.get(instance.hostKey);
+      if (!host) {
+        host = {
+          key: instance.hostKey,
+          label: instance.hostLabel,
+          sections: new Map(),
+          rssBytes: 0,
+          privateBytes: 0,
+          instanceCount: 0,
+        };
+        byHost.set(instance.hostKey, host);
       }
-    >();
-    for (const instance of visibleInstances) {
-      const workspaceId = instance.agent?.workspaceId ?? null;
-      const key = workspaceId ?? "__unassigned__";
-      let group = byWorkspace.get(key);
-      if (!group) {
-        group = {
-          key,
-          workspaceId,
-          title: workspaceId
-            ? (instance.agent?.workspaceTitle ?? `workspace ${workspaceId.slice(0, 8)}`)
-            : "未归属 workspace",
+      let section = host.sections.get(instance.groupKey);
+      if (!section) {
+        section = {
+          bucket: instance.groupKey,
+          title: instance.groupTitle,
           instances: [],
           rssBytes: 0,
           privateBytes: 0,
-          lastUserMessageAt: null,
-          lastActivityAt: null,
         };
-        byWorkspace.set(key, group);
+        host.sections.set(instance.groupKey, section);
       }
-      group.instances.push(instance);
-      group.rssBytes += instance.totalRssBytes;
-      group.privateBytes =
-        group.privateBytes != null && instance.totalPrivateBytes != null
-          ? group.privateBytes + instance.totalPrivateBytes
+      section.instances.push(instance);
+      section.rssBytes += instance.totalRssBytes;
+      section.privateBytes =
+        section.privateBytes != null && instance.totalPrivateBytes != null
+          ? section.privateBytes + instance.totalPrivateBytes
           : null;
-      const userMessageAt = instance.agent?.lastUserMessageAt ?? null;
-      if (
-        userMessageAt &&
-        (group.lastUserMessageAt == null || Date.parse(userMessageAt) > Date.parse(group.lastUserMessageAt))
-      ) {
-        group.lastUserMessageAt = userMessageAt;
-      }
-      const activityAt = instance.agent?.lastActivityAt ?? null;
-      if (activityAt && (group.lastActivityAt == null || Date.parse(activityAt) > Date.parse(group.lastActivityAt))) {
-        group.lastActivityAt = activityAt;
-      }
+      host.rssBytes += instance.totalRssBytes;
+      host.privateBytes =
+        host.privateBytes != null && instance.totalPrivateBytes != null
+          ? host.privateBytes + instance.totalPrivateBytes
+          : null;
+      host.instanceCount += 1;
     }
-    // Rows follow commit usage too, with live sessions above exited ones so a
-    // mixed group still reads as a session list.
-    for (const group of byWorkspace.values()) {
-      group.instances.sort((a, b) => {
-        const exited = (item: (typeof group.instances)[number]) =>
-          item.provider === false || item.agent?.status === "closed" ? 1 : 0;
-        return (
-          exited(a) - exited(b) ||
-          (b.totalPrivateBytes ?? b.totalRssBytes) - (a.totalPrivateBytes ?? a.totalRssBytes)
-        );
-      });
-    }
-    return [...byWorkspace.values()].sort(
-      (a, b) => (b.privateBytes ?? b.rssBytes) - (a.privateBytes ?? a.rssBytes),
-    );
-  }, [visibleInstances]);
+    const bucketOrder = ["paseo-ui", "paseo-daemon", "opencode", "ocserve"];
+    const bucketRank = (bucket: string) => {
+      const index = bucketOrder.indexOf(bucket);
+      return index < 0 ? 99 : index;
+    };
+    return [...byHost.values()]
+      .sort((a, b) => (a.key === "local" ? 0 : 1) - (b.key === "local" ? 0 : 1) || a.label.localeCompare(b.label))
+      .map((host) => ({
+        ...host,
+        sections: [...host.sections.values()].sort((a, b) => bucketRank(a.bucket) - bucketRank(b.bucket)),
+      }));
+  }, [data]);
+
+  const sectionKey = (hostKey: string, bucket: string) => `${hostKey}:${bucket}`;
+  const isSectionExpanded = (hostKey: string, bucket: string) =>
+    expandedSections[sectionKey(hostKey, bucket)] === true;
+  const toggleSection = (hostKey: string, bucket: string) => {
+    const key = sectionKey(hostKey, bucket);
+    setExpandedSections((previous) => ({ ...previous, [key]: !previous[key] }));
+  };
+  const toggleHost = (host: (typeof groups)[number]) => {
+    const keys = host.sections.map((section) => sectionKey(host.key, section.bucket));
+    const anyExpanded = keys.some((key) => expandedSections[key] === true);
+    setExpandedSections((previous) => {
+      const next = { ...previous };
+      for (const key of keys) next[key] = !anyExpanded;
+      return next;
+    });
+  };
 
   return (
     <View style={styles.screen}>
@@ -301,140 +312,170 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
           </Text>
           <Text style={styles.statLabel}>
             {data?.system
-              ? `GB 系统已提交(${Math.round((data.system.committedBytes / data.system.commitLimitBytes) * 100)}%)`
-              : "GB 系统已提交"}
+              ? `GB system committed (${Math.round((data.system.committedBytes / data.system.commitLimitBytes) * 100)}%)`
+              : "GB system committed"}
           </Text>
         </View>
         <View>
-          <Text style={styles.statValue}>{data ? `${groups.length} / ${visibleInstances.length}` : "…"}</Text>
-          <Text style={styles.statLabel}>workspace / 实例</Text>
+          <Text style={styles.statValue}>{data ? `${groups.length} / ${data.instanceCount}` : "…"}</Text>
+          <Text style={styles.statLabel}>groups / instances</Text>
         </View>
         <View>
           <Text style={styles.statValue}>
             {data ? (
-              visibleTotals.privateBytes != null ? (
+              data.totalPrivateBytes != null ? (
                 <>
-                  <Text style={styles.memDim}>{formatMb(visibleTotals.rssBytes)} / </Text>
-                  {formatMb(visibleTotals.privateBytes)}
+                  <Text style={styles.memDim}>{formatMb(data.totalRssBytes)} / </Text>
+                  {formatMb(data.totalPrivateBytes)}
                 </>
               ) : (
-                formatMb(visibleTotals.rssBytes)
+                formatMb(data.totalRssBytes)
               )
             ) : (
               "…"
             )}
           </Text>
-          <Text style={styles.statLabel}>MB 总内存(工作集/提交)</Text>
+          <Text style={styles.statLabel}>MB total memory (working set / commit)</Text>
         </View>
         <View>
-          <Text style={styles.statLabel}>{data ? `更新于 ${formatClock(data.collectedAt)}` : "加载中"}</Text>
-          <Text style={styles.statLabel}>{statusSummary ? `会话:${statusSummary}` : ""}</Text>
+          <Text style={styles.statLabel}>{data ? `Updated ${formatClock(data.collectedAt)}` : "Loading"}</Text>
+          <Text style={styles.statLabel}>{statusSummary ? `Sessions: ${statusSummary}` : ""}</Text>
         </View>
       </View>
 
       {query.isError ? (
         <Text style={styles.mutedText}>
-          采集失败:{query.error instanceof Error ? query.error.message : String(query.error)}
+          Collection failed: {query.error instanceof Error ? query.error.message : String(query.error)}
         </Text>
       ) : null}
 
-      <View style={styles.sectionRow}>
-        <Text style={styles.sectionTitle}>实例明细（按 workspace 分组,内存=工作集/提交）</Text>
-        {hiddenCount > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={showClosed ? "隐藏其他进程" : "显示其他进程"}
-            onPress={() => setShowClosed((value) => !value)}
-          >
-            <Text style={styles.sectionToggle}>
-              {showClosed ? `隐藏其他进程 ${hiddenCount}` : `显示其他进程 ${hiddenCount}`}
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
+      <Text style={styles.sectionTitle}>
+        Paseo UI · Paseo daemon · opencode · ocserve (memory = working set / commit)
+      </Text>
       <ScrollView style={{ flex: 1 }}>
-        {groups.map((group) => {
-          const workspaceId = group.workspaceId;
-          const groupLastUsedAt = group.lastUserMessageAt ?? group.lastActivityAt;
-          const groupLastUsed = groupLastUsedAt ? formatLastUsed(groupLastUsedAt) : null;
-          const groupLastUsedLabel = group.lastUserMessageAt ? "最近使用" : "最近活动";
-          const groupHeaderContent = (
-            <>
-              <View style={styles.groupTitleRow}>
-                <Text style={styles.wsName} numberOfLines={1}>
-                  {group.title}
-                </Text>
-                <Text style={styles.groupMem}>
-                  {group.privateBytes != null ? (
-                    <>
-                      <Text style={styles.memDim}>{formatBytes(group.rssBytes)} / </Text>
-                      {formatBytes(group.privateBytes)}
-                    </>
-                  ) : (
-                    formatBytes(group.rssBytes)
-                  )}
-                </Text>
-              </View>
-              <Text style={styles.groupMeta} numberOfLines={1}>
-                {`${group.instances.length} 个实例${groupLastUsed ? ` · ${groupLastUsedLabel} ${groupLastUsed}` : ""}`}
-              </Text>
-            </>
+        {groups.map((host) => {
+          const hostExpanded = host.sections.some((section) =>
+            isSectionExpanded(host.key, section.bucket),
           );
           return (
-            <View key={group.key} style={styles.groupBlock}>
-              {workspaceId && navigation?.openWorkspace ? (
-                <Pressable
-                  accessibilityRole="link"
-                  accessibilityLabel={`打开 workspace ${group.title}`}
-                  style={styles.groupHeader}
-                  onPress={() => navigation.openWorkspace?.({ workspaceId })}
-                >
-                  {groupHeaderContent}
-                </Pressable>
-              ) : (
-                <View style={styles.groupHeader}>{groupHeaderContent}</View>
-              )}
-              {group.instances.map((instance) => {
+            <View key={host.key} style={styles.hostBlock}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Toggle ${host.label}`}
+                style={styles.hostHeader}
+                onPress={() => toggleHost(host)}
+              >
+                <Text style={styles.chevron}>{hostExpanded ? "▾" : "▸"}</Text>
+                <Text style={styles.hostTitle} numberOfLines={1}>
+                  {host.label}
+                </Text>
+                <Text style={styles.groupMem}>
+                  {host.privateBytes != null ? (
+                    <>
+                      <Text style={styles.memDim}>{formatBytes(host.rssBytes)} / </Text>
+                      {formatBytes(host.privateBytes)}
+                    </>
+                  ) : (
+                    formatBytes(host.rssBytes)
+                  )}
+                </Text>
+              </Pressable>
+              <Text style={styles.hostMeta}>
+                {`${host.instanceCount} ${host.instanceCount === 1 ? "instance" : "instances"}`}
+              </Text>
+              {host.sections.map((section) => {
+                const expanded = isSectionExpanded(host.key, section.bucket);
+                return (
+                  <View key={`${host.key}:${section.bucket}`} style={styles.groupBlock}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Toggle ${section.title}`}
+                      style={styles.groupHeader}
+                      onPress={() => toggleSection(host.key, section.bucket)}
+                    >
+                      <View style={styles.groupTitleRow}>
+                        <Text style={styles.chevron}>{expanded ? "▾" : "▸"}</Text>
+                        <Text style={styles.wsName} numberOfLines={1}>
+                          {section.title}
+                        </Text>
+                        <Text style={styles.groupMem}>
+                          {section.privateBytes != null ? (
+                            <>
+                              <Text style={styles.memDim}>{formatBytes(section.rssBytes)} / </Text>
+                              {formatBytes(section.privateBytes)}
+                            </>
+                          ) : (
+                            formatBytes(section.rssBytes)
+                          )}
+                        </Text>
+                      </View>
+                      <Text style={styles.groupMeta} numberOfLines={1}>
+                        {`${section.instances.length} ${section.instances.length === 1 ? "instance" : "instances"}`}
+                      </Text>
+                    </Pressable>
+                    {expanded
+                      ? section.instances.map((instance) => {
                 const agent = instance.agent;
-                const sessionLabel = agent?.title ? agent.title : `agent ${instance.agentId.slice(0, 8)}`;
-                const agentLabel = `${group.title} → ${sessionLabel}`;
-                const metaParts: string[] = [`${instance.processCount} 个进程`];
-                if (agent) metaParts.push(agent.archivedAt ? "已归档" : agent.status);
+                const isHost = instance.kind === "host";
+                const sessionLabel = isHost
+                  ? instance.name
+                  : agent?.title
+                    ? agent.title
+                    : instance.name || `agent ${instance.agentId.slice(0, 8)}`;
+                const agentLabel = `${section.title} → ${sessionLabel}`;
+                const isTree =
+                  instance.agentId.includes(":sub:") || instance.agentId.includes(":leftover:");
+                const metaParts: string[] = [];
+                if (instance.processCount > 1) metaParts.push(`${instance.processCount} processes`);
                 const age = instance.startedAt ? formatAge(instance.startedAt) : null;
-                if (age) metaParts.push(`运行 ${age}`);
-                const lastUsedAt = agent?.lastUserMessageAt ?? agent?.lastActivityAt ?? null;
-                const lastUsed = lastUsedAt ? formatLastUsed(lastUsedAt) : null;
-                if (lastUsed) metaParts.push(`${agent?.lastUserMessageAt ? "最近使用" : "最近活动"} ${lastUsed}`);
-                // A closed agent has no runtime left to close, and an
-                // independent instance is only marker-inherited: the button is
-                // meaningless in both cases.
-                const runtimeAlive =
-                  agent != null && agent.status !== "closed" && instance.provider !== false;
+                if (isHost) {
+                  if (age) metaParts.push(`running ${age}`);
+                  if (instance.agentCwd) metaParts.push(instance.agentCwd);
+                } else {
+                  if (agent) metaParts.push(agent.archivedAt ? "archived" : agent.status);
+                  if (age) metaParts.push(`running ${age}`);
+                  const lastUsedAt = agent?.lastUserMessageAt ?? agent?.lastActivityAt ?? null;
+                  const lastUsed = lastUsedAt ? formatLastUsed(lastUsedAt) : null;
+                  if (lastUsed)
+                    metaParts.push(`${agent?.lastUserMessageAt ? "last used" : "last active"} ${lastUsed}`);
+                }
                 const idleHours = agent?.lastUserMessageAt
                   ? (Date.now() - Date.parse(agent.lastUserMessageAt)) / 3600000
                   : null;
                 const canClose =
-                  runtimeAlive &&
+                  agent != null &&
                   agent.status !== "running" &&
-                  idleHours != null &&
-                  idleHours >= IDLE_CLOSE_HOURS;
-                if (instance.provider === false) metaParts.push("非 provider");
-                metaParts.push(instance.agentId.slice(0, 7));
-                if (instance.agentCwd) metaParts.push(instance.agentCwd);
-                const topProcesses = instance.processes.slice(0, TOP_PROCESSES);
+                  (agent.archivedAt != null || (idleHours != null && idleHours >= IDLE_CLOSE_HOURS));
+                const isLeftover = agent != null && (agent.archivedAt != null || agent.status === "closed");
+                if (!isHost) {
+                  metaParts.push(instance.agentId.slice(0, 7));
+                  if (instance.agentCwd) metaParts.push(instance.agentCwd);
+                }
+                // Agent and subprocess rows are the interesting ones even when
+                // the tree is small, so the 150 MB cutoff only applies to the
+                // named Paseo/opencode/ocserve components.
+                const showProcesses =
+                  instance.processCount > 1 &&
+                  (instance.kind === "agent" || isTree || instance.totalRssBytes >= SUBPROCESS_MIN_BYTES);
+                const visibleProcesses = instance.processes.filter(
+                  (proc) => proc.rssBytes >= PROCESS_MIN_BYTES,
+                );
+                const topProcesses = showProcesses ? visibleProcesses.slice(0, TOP_PROCESSES) : [];
+                const canOpenAgent =
+                  !isHost && instance.hostKey === "local" && Boolean(navigation?.openAgent);
                 const sessionTitle = (
-                  <Text style={navigation?.openAgent ? styles.nameLink : styles.name} numberOfLines={2}>
+                  <Text style={canOpenAgent ? styles.nameLink : styles.name} numberOfLines={2}>
                     {sessionLabel}
                   </Text>
                 );
                 return (
-                  <View key={`${instance.agentId}:${instance.provider ? "p" : "i"}`} style={styles.instanceBlock}>
-                    {navigation?.openAgent ? (
+                  <View key={instance.agentId} style={styles.instanceBlock}>
+                    {canOpenAgent ? (
                       <Pressable
                         accessibilityRole="link"
-                        accessibilityLabel={`打开 agent ${agentLabel}`}
+                        accessibilityLabel={`Open agent ${agentLabel}`}
                         style={styles.titleBlock}
-                        onPress={() => navigation.openAgent?.({ agentId: instance.agentId })}
+                        onPress={() => navigation?.openAgent?.({ agentId: instance.agentId })}
                       >
                         {sessionTitle}
                       </Pressable>
@@ -455,57 +496,67 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
                           `${formatMb(instance.totalRssBytes)} MB`
                         )}
                       </Text>
-                      {canClose ? <Text style={styles.idleBadge}>可关闭</Text> : null}
-                      {runtimeAlive ? (
+                      {isLeftover ? (
+                        <Text style={styles.idleBadge}>leftover</Text>
+                      ) : canClose ? (
+                        <Text style={styles.idleBadge}>safe to close</Text>
+                      ) : null}
+                      {isHost || instance.hostKey !== "local" ? null : (
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={`关闭 agent ${agentLabel}`}
+                          accessibilityLabel={
+                            isLeftover
+                              ? `Kill leftover processes for ${agentLabel}`
+                              : `Close agent ${agentLabel}`
+                          }
                           disabled={closingAgentId === instance.agentId}
                           style={[styles.closeButton, canClose ? styles.closeButtonIdle : null]}
                           onPress={() => handleClose(instance.agentId)}
                         >
                           <Text style={[styles.closeButtonText, canClose ? styles.closeButtonIdleText : null]}>
-                            {closingAgentId === instance.agentId ? "…" : "关闭 agent"}
+                            {closingAgentId === instance.agentId
+                              ? "…"
+                              : isLeftover
+                                ? "Kill leftovers"
+                                : "Close agent"}
                           </Text>
                         </Pressable>
-                      ) : null}
+                      )}
                     </View>
-                    <Text style={styles.command} numberOfLines={1}>
-                      {instance.command}
-                    </Text>
                     {topProcesses.map((proc) => (
                       <Text key={proc.pid} style={styles.processRow} numberOfLines={1}>
                         {proc.pid === instance.pid ? "▸" : "·"} {proc.name} {proc.pid} {formatMb(proc.rssBytes)} MB
                       </Text>
                     ))}
-                    {instance.processCount > topProcesses.length ? (
+                    {showProcesses && visibleProcesses.length > topProcesses.length ? (
                       <Text style={styles.processRow} numberOfLines={1}>
-                        … 还有 {instance.processCount - topProcesses.length} 个进程
+                        … {visibleProcesses.length - topProcesses.length} more{" "}
+                        {visibleProcesses.length - topProcesses.length === 1 ? "process" : "processes"}
                       </Text>
                     ) : null}
+                  </View>
+                );
+                      })
+                      : null}
                   </View>
                 );
               })}
             </View>
           );
         })}
-        {data && visibleInstances.length === 0 ? (
-          <Text style={styles.mutedText}>
-            {hiddenCount > 0
-              ? `没有运行中的实例,${hiddenCount} 个其他进程已隐藏。`
-              : "当前没有运行中的 agent CLI 进程。"}
-          </Text>
+        {data && data.instances.length === 0 ? (
+          <Text style={styles.mutedText}>No agent CLI processes are currently running.</Text>
         ) : null}
-        {closeError ? <Text style={styles.mutedText}>关闭失败:{closeError}</Text> : null}
+        {closeError ? <Text style={styles.mutedText}>Close failed: {closeError}</Text> : null}
       </ScrollView>
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="立即刷新"
+        accessibilityLabel="Refresh now"
         style={styles.button}
         onPress={() => void query.refetch()}
       >
-        <Text style={styles.buttonText}>刷新</Text>
+        <Text style={styles.buttonText}>Refresh</Text>
       </Pressable>
     </View>
   );

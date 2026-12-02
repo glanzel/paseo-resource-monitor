@@ -23,10 +23,14 @@ const agentSession = z.object({
 });
 
 const cliInstance = z.object({
+  kind: z.enum(["agent", "host"]),
+  hostKey: z.string(),
+  hostLabel: z.string(),
+  groupKey: z.string(),
+  groupTitle: z.string(),
   agentId: z.string(),
   agentCwd: z.string().nullable(),
   agent: agentSession.nullable(),
-  provider: z.boolean(),
   pid: z.number(),
   name: z.string(),
   command: z.string(),

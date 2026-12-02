@@ -105,20 +105,10 @@ function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProp
     data?.system && data.system.commitLimitBytes > 0
       ? data.system.committedBytes / data.system.commitLimitBytes
       : null;
-  // Same scope as the detail screen: exited agents are leftovers, not running
-  // agent CLI instances, so they stay out of the sidebar summary.
-  const running =
-    data?.instances.filter((item) => item.provider !== false && item.agent?.status !== "closed") ??
-    [];
-  const runningRss = running.reduce((sum, item) => sum + item.totalRssBytes, 0);
-  const anyPrivate = running.some((item) => item.totalPrivateBytes != null);
-  const runningPrivate = anyPrivate
-    ? running.reduce((sum, item) => sum + (item.totalPrivateBytes ?? 0), 0)
-    : null;
   const summary = data
-    ? runningPrivate != null
-      ? `${running.length} · ${formatMb(runningRss)}/${formatMb(runningPrivate)} MB`
-      : `${running.length} · ${formatMb(runningRss)} MB`
+    ? data.totalPrivateBytes != null
+      ? `${data.instanceCount} · ${formatMb(data.totalRssBytes)}/${formatMb(data.totalPrivateBytes)} MB`
+      : `${data.instanceCount} · ${formatMb(data.totalRssBytes)} MB`
     : "…";
   const summaryColor =
     commitRatio != null && commitRatio >= 0.9
@@ -129,7 +119,7 @@ function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProp
   return (
     <SidebarRow
       icon="Activity"
-      label="Agent 实例"
+      label="Agent instances"
       active={currentScreen?.screenId === "monitor"}
       trailing={
         <Text style={{ color: summaryColor, fontSize: 11, fontVariant: ["tabular-nums"] }}>
@@ -142,11 +132,11 @@ function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProp
 }
 
 export default function contribute(client: PluginClientContext) {
-  client.addScreen({ id: "monitor", title: "Agent 进程", Component: MonitorScreen });
-  client.addSidebarFooterItem({ id: "monitor", title: "Agent 实例监控", Component: MonitorItem });
+  client.addScreen({ id: "monitor", title: "Agent processes", Component: MonitorScreen });
+  client.addSidebarFooterItem({ id: "monitor", title: "Agent instances monitor", Component: MonitorItem });
   client.addCommandCenterItem({
     id: "open-monitor",
-    title: "打开 Agent 进程监控",
+    title: "Open Agent process monitor",
     icon: "Activity",
     keywords: ["agent", "devin", "claude", "codex", "process", "memory", "monitor", "cli"],
     context: "global",
