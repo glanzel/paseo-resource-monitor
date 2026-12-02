@@ -2,7 +2,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import {
   monitorCloseAgent,
   monitorKillProcesses,
@@ -113,6 +113,7 @@ export function MonitorScreen({
   });
   const data = query.data;
   const compact = dense || layout.compact;
+  const window = useWindowDimensions();
   const [closingAgentId, setClosingAgentId] = useState<string | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
   const [killDialog, setKillDialog] = useState<KillDialogState | null>(null);
@@ -291,7 +292,9 @@ export function MonitorScreen({
     () => ({
       screen: {
         flex: 1,
-        ...(popover ? { height: "100%" as const, minHeight: 480 } : {}),
+        ...(popover
+          ? { height: Math.max(480, window.height - 16), maxHeight: window.height - 16 }
+          : {}),
         padding: popover ? 10 : compact ? 16 : 24,
         gap: popover ? 8 : compact ? 10 : 14,
         backgroundColor: theme.colors.surface0,
@@ -472,7 +475,7 @@ export function MonitorScreen({
       dialogKillText: { color: "#fff", fontSize: 11, fontWeight: "700" as const },
       mutedText: { color: theme.colors.foregroundMuted, fontSize: 12 },
     }),
-    [theme, compact, popover],
+    [theme, compact, popover, window.height],
   );
 
   const statusSummary = data?.agents
