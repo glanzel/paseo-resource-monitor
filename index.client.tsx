@@ -1,4 +1,8 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginPopoverProps,
+  PluginSidebarItemProps,
+} from "@getpaseo/plugin/client";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -7,7 +11,11 @@ import { Text } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
-function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+function MonitorPopover({ theme, layout, close }: PluginPopoverProps) {
+  return <MonitorScreen theme={theme} layout={layout} dense onClose={close} />;
+}
+
+function MonitorItem({ openPopover, theme }: PluginSidebarItemProps) {
   const paseo = usePaseo();
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
@@ -119,21 +127,20 @@ function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProp
   return (
     <SidebarRow
       icon="Activity"
-      label="Agent instances"
-      active={currentScreen?.screenId === "monitor"}
+      label="Speicherlast"
       trailing={
         <Text style={{ color: summaryColor, fontSize: 11, fontVariant: ["tabular-nums"] }}>
           {summary}
         </Text>
       }
-      onPress={() => openScreen({ screenId: "monitor" })}
+      onPress={() => openPopover(MonitorPopover)}
     />
   );
 }
 
 export default function contribute(client: PluginClientContext) {
   client.addScreen({ id: "monitor", title: "Agent processes", Component: MonitorScreen });
-  client.addSidebarFooterItem({ id: "monitor", title: "Agent instances monitor", Component: MonitorItem });
+  client.addSidebarFooterItem({ id: "monitor", title: "Speicherlast", Component: MonitorItem });
   client.addCommandCenterItem({
     id: "open-monitor",
     title: "Open Agent process monitor",

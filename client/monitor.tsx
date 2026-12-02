@@ -64,7 +64,40 @@ function formatLastUsed(iso: string): string | null {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) {
+type MonitorScreenProps = Pick<PluginScreenProps, "theme" | "layout" | "navigation"> & {
+  dense?: boolean;
+  onClose?: () => void;
+};
+
+type KillTarget = {
+  key: string;
+  hostKey: string;
+  name: string;
+  memory: number;
+  processCount: number;
+  pids: number[];
+  processes: MonitorSnapshot["instances"][number]["processes"];
+};
+
+type KillDialogState = {
+  hostKey: string;
+  title: string;
+  targets: KillTarget[];
+};
+
+type KillResult = {
+  requested: number;
+  remaining: number[];
+  error: string | null;
+};
+
+export function MonitorScreen({
+  theme,
+  layout,
+  navigation,
+  dense = false,
+  onClose,
+}: MonitorScreenProps) {
   const snapshot = useRpc(monitorSnapshot);
   const closeAgent = useRpc(monitorCloseAgent);
   const killProcesses = useRpc(monitorKillProcesses);
@@ -74,13 +107,14 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
     staleTime: Infinity,
   });
   const data = query.data;
-  const compact = layout.compact;
+  const compact = dense || layout.compact;
   const [closingAgentId, setClosingAgentId] = useState<string | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
-  const [confirmKill, setConfirmKill] = useState<string | null>(null);
-  const [confirmHostKill, setConfirmHostKill] = useState<string | null>(null);
-  const [killing, setKilling] = useState<string | null>(null);
+  const [killDialog, setKillDialog] = useState<KillDialogState | null>(null);
+  const [selectedTargets, setSelectedTargets] = useState<Set<string>>(new Set());
+  const [killing, setKilling] = useState(false);
   const [killError, setKillError] = useState<string | null>(null);
+  const [killResult, setKillResult] = useState<KillResult | null>(null);
   const pollTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
   useEffect(
     () => () => {
@@ -117,32 +151,81 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
       .finally(() => setClosingAgentId(null));
   };
 
-  const handleKill = (key: string, hostKey: string, pids: number[]) => {
-    if (killing !== null || pids.length === 0) return;
-    setKilling(key);
+  const toTarget = (instance: MonitorSnapshot["instances"][number]): KillTarget => ({
+    key: instance.agentId,
+    hostKey: instance.hostKey,
+    name: instance.name,
+    memory: instance.totalRssBytes,
+    processCount: instance.processCount,
+    pids: instance.processes.map((proc) => proc.pid),
+    processes: instance.processes,
+  });
+
+  const openKillDialog = (hostKey: string, title: string, targets: KillTarget[]) => {
+    if (targets.length === 0) return;
+    setKillDialog({ hostKey, title, targets });
+    setSelectedTargets(new Set(targets.map((target) => target.key)));
+    setKillResult(null);
     setKillError(null);
-    void killProcesses({ hostKey, pids })
-      .then((res) => {
-        if (!res.ok) setKillError(res.error ?? "Beenden fehlgeschlagen");
-        void query.refetch();
-      })
-      .catch((error) => setKillError(error instanceof Error ? error.message : String(error)))
-      .finally(() => {
-        setKilling(null);
-        setConfirmKill(null);
-        setConfirmHostKill(null);
-      });
   };
 
-  const killTree = (instance: MonitorSnapshot["instances"][number]) =>
-    handleKill(
-      instance.agentId,
-      instance.hostKey,
-      instance.processes.map((proc) => proc.pid),
-    );
+  const openHostLeftovers = (host: {
+    key: string;
+    label: string;
+    sections: Array<{ instances: MonitorSnapshot["instances"] }>;
+  }) => {
+    const targets = host.sections
+      .flatMap((section) => section.instances)
+      .filter((instance) => instance.agentId.includes(":leftover:"))
+      .map(toTarget);
+    openKillDialog(host.key, `Leftovers · ${host.label}`, targets);
+  };
 
-  const killLeftovers = (host: { key: string; leftoverPids: number[] }) =>
-    handleKill(`host:${host.key}`, host.key, host.leftoverPids);
+  const openTreeKill = (instance: MonitorSnapshot["instances"][number]) =>
+    openKillDialog(instance.hostKey, `Prozesse beenden · ${instance.name}`, [toTarget(instance)]);
+
+  const toggleTarget = (key: string) => {
+    setSelectedTargets((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const closeKillDialog = () => {
+    if (killing) return;
+    setKillDialog(null);
+    setKillResult(null);
+    setKillError(null);
+  };
+
+  const confirmKill = async () => {
+    if (!killDialog || killing) return;
+    const targets = killDialog.targets.filter((target) => selectedTargets.has(target.key));
+    const pids = [...new Set(targets.flatMap((target) => target.pids))];
+    if (pids.length === 0) return;
+    setKilling(true);
+    setKillError(null);
+    setKillResult(null);
+    try {
+      const result = await killProcesses({ hostKey: killDialog.hostKey, pids });
+      const refreshed = await query.refetch();
+      const alivePids = new Set<number>();
+      for (const instance of refreshed.data?.instances ?? []) {
+        for (const proc of instance.processes) alivePids.add(proc.pid);
+      }
+      setKillResult({
+        requested: pids.length,
+        remaining: pids.filter((pid) => alivePids.has(pid)),
+        error: result.ok ? null : result.error,
+      });
+    } catch (error) {
+      setKillError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setKilling(false);
+    }
+  };
 
   const styles = useMemo(
     () => ({
@@ -156,6 +239,9 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
       topBarText: { flex: 1, minWidth: 0 },
       topBarTitle: { color: theme.colors.foreground, fontSize: compact ? 16 : 18, fontWeight: "700" as const },
       topBarMeta: { color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 1 },
+      topBarActions: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6 },
+      iconButton: { paddingHorizontal: 6, paddingVertical: 2 },
+      iconButtonText: { color: theme.colors.foregroundMuted, fontSize: 18, lineHeight: 18 },
       refreshButton: {
         paddingHorizontal: 10,
         paddingVertical: 5,
@@ -187,6 +273,7 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
         paddingHorizontal: 10,
         paddingVertical: 8,
         gap: 4,
+        marginBottom: 12,
       },
       hostHeaderRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
       hostToggle: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, flex: 1, minWidth: 0 },
@@ -253,6 +340,74 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
       closeButtonIdle: { borderColor: theme.colors.statusWarning },
       closeButtonIdleText: { color: theme.colors.statusWarning },
       processRow: { color: theme.colors.foregroundMuted, fontSize: 10, marginLeft: 14 },
+      overlay: {
+        position: "absolute" as const,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        backgroundColor: "rgba(0,0,0,0.45)",
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        padding: 12,
+        zIndex: 10,
+      },
+      dialog: {
+        width: "100%" as const,
+        maxWidth: 520,
+        maxHeight: "85%" as const,
+        backgroundColor: theme.colors.surface1,
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        padding: 12,
+        gap: 8,
+      },
+      dialogHeader: { flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 8 },
+      dialogTitle: { color: theme.colors.foreground, fontSize: 15, fontWeight: "700" as const },
+      dialogMeta: { color: theme.colors.foregroundMuted, fontSize: 10, marginTop: 2 },
+      dialogClose: { paddingHorizontal: 6, paddingVertical: 2 },
+      dialogCloseText: { color: theme.colors.foregroundMuted, fontSize: 20, lineHeight: 20 },
+      targetList: { maxHeight: 300 },
+      targetRow: {
+        flexDirection: "row" as const,
+        alignItems: "flex-start" as const,
+        gap: 8,
+        paddingVertical: 6,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+      },
+      checkbox: { color: theme.colors.accent, fontSize: 14, width: 16 },
+      targetBody: { flex: 1, minWidth: 0, gap: 1 },
+      targetName: { color: theme.colors.foreground, fontSize: 12, fontWeight: "600" as const },
+      targetMeta: { color: theme.colors.foregroundMuted, fontSize: 10 },
+      targetProcs: { color: theme.colors.foregroundMuted, fontSize: 10 },
+      targetDone: { color: theme.colors.statusSuccess, fontSize: 10 },
+      targetAlive: { color: theme.colors.statusWarning, fontSize: 10 },
+      dialogError: { color: theme.colors.statusDanger, fontSize: 11 },
+      dialogResult: { color: theme.colors.foreground, fontSize: 11 },
+      dialogActions: {
+        flexDirection: "row" as const,
+        justifyContent: "flex-end" as const,
+        gap: 8,
+        paddingTop: 4,
+      },
+      dialogCancel: {
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+      },
+      dialogCancelText: { color: theme.colors.foregroundMuted, fontSize: 11 },
+      dialogKill: {
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 8,
+        backgroundColor: theme.colors.statusDanger,
+      },
+      dialogKillDisabled: { opacity: 0.5 },
+      dialogKillText: { color: "#fff", fontSize: 11, fontWeight: "700" as const },
       mutedText: { color: theme.colors.foregroundMuted, fontSize: 12 },
     }),
     [theme, compact],
@@ -284,7 +439,7 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
       rssBytes: number;
       privateBytes: number | null;
       instanceCount: number;
-      leftoverPids: number[];
+      leftoverTrees: number;
     };
     const byHost = new Map<string, Host>();
     for (const instance of data?.instances ?? []) {
@@ -297,7 +452,7 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
           rssBytes: 0,
           privateBytes: 0,
           instanceCount: 0,
-          leftoverPids: [],
+          leftoverTrees: 0,
         };
         byHost.set(instance.hostKey, host);
       }
@@ -324,9 +479,7 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
           ? host.privateBytes + instance.totalPrivateBytes
           : null;
       host.instanceCount += 1;
-      if (instance.agentId.includes(":leftover:")) {
-        for (const proc of instance.processes) host.leftoverPids.push(proc.pid);
-      }
+      if (instance.agentId.includes(":leftover:")) host.leftoverTrees += 1;
     }
     const bucketOrder = ["paseo-ui", "paseo-daemon", "opencode", "ocserve"];
     const bucketRank = (bucket: string) => {
@@ -366,6 +519,11 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
   ];
   const hostColor = (index: number) => hostColors[index % hostColors.length];
   const hostTotalRss = groups.reduce((sum, host) => sum + host.rssBytes, 0);
+  const dialogTargets = killDialog?.targets ?? [];
+  const dialogSelected = dialogTargets.filter((target) => selectedTargets.has(target.key));
+  const dialogSelectedMemory = dialogSelected.reduce((sum, target) => sum + target.memory, 0);
+  const dialogSelectedPids = dialogSelected.reduce((sum, target) => sum + target.pids.length, 0);
+  const dialogTotalMemory = dialogTargets.reduce((sum, target) => sum + target.memory, 0);
   const bucketColor = (bucket: string) =>
     bucket === "opencode"
       ? theme.colors.statusSuccess
@@ -384,14 +542,26 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
               : "Lade…"}
           </Text>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Refresh now"
-          style={styles.refreshButton}
-          onPress={() => void query.refetch()}
-        >
-          <Text style={styles.refreshButtonText}>Refresh</Text>
-        </Pressable>
+        <View style={styles.topBarActions}>
+          {onClose ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Schließen"
+              style={styles.iconButton}
+              onPress={onClose}
+            >
+              <Text style={styles.iconButtonText}>×</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Refresh now"
+            style={styles.refreshButton}
+            onPress={() => void query.refetch()}
+          >
+            <Text style={styles.refreshButtonText}>Refresh</Text>
+          </Pressable>
+        </View>
       </View>
 
       {query.isError ? (
@@ -450,33 +620,15 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
                     </Text>
                   </View>
                 </Pressable>
-                {host.leftoverPids.length > 0 ? (
-                  confirmHostKill === host.key ? (
-                    <View style={styles.hostActions}>
-                      <Text style={styles.confirmText}>Leftovers?</Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={killing !== null}
-                        onPress={() => killLeftovers(host)}
-                      >
-                        <Text style={styles.confirmYes}>
-                          {killing === `host:${host.key}` ? "…" : "Ja"}
-                        </Text>
-                      </Pressable>
-                      <Pressable accessibilityRole="button" onPress={() => setConfirmHostKill(null)}>
-                        <Text style={styles.confirmNo}>Nein</Text>
-                      </Pressable>
-                    </View>
-                  ) : (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Kill ${host.leftoverPids.length} leftover processes on ${host.label}`}
-                      style={styles.killButton}
-                      onPress={() => setConfirmHostKill(host.key)}
-                    >
-                      <Text style={styles.killButtonText}>Leftovers {host.leftoverPids.length}</Text>
-                    </Pressable>
-                  )
+                {host.leftoverTrees > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Show ${host.leftoverTrees} leftover groups on ${host.label}`}
+                    style={styles.killButton}
+                    onPress={() => openHostLeftovers(host)}
+                  >
+                    <Text style={styles.killButtonText}>Leftovers {host.leftoverTrees}</Text>
+                  </Pressable>
                 ) : null}
               </View>
               <View style={styles.hostBarTrack}>
@@ -609,35 +761,14 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
                         <Text style={styles.idleBadge}>safe to close</Text>
                       ) : null}
                       {isTree ? (
-                        confirmKill === instance.agentId ? (
-                          <View style={styles.confirmRow}>
-                            <Text style={styles.confirmText}>Beenden?</Text>
-                            <Pressable
-                              accessibilityRole="button"
-                              disabled={killing !== null}
-                              onPress={() => killTree(instance)}
-                            >
-                              <Text style={styles.confirmYes}>
-                                {killing === instance.agentId ? "…" : "Ja"}
-                              </Text>
-                            </Pressable>
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() => setConfirmKill(null)}
-                            >
-                              <Text style={styles.confirmNo}>Nein</Text>
-                            </Pressable>
-                          </View>
-                        ) : (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Beende ${instance.name} (${instance.processCount} Prozesse)`}
-                            style={styles.killButton}
-                            onPress={() => setConfirmKill(instance.agentId)}
-                          >
-                            <Text style={styles.killButtonText}>Beenden</Text>
-                          </Pressable>
-                        )
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Beende ${instance.name} (${instance.processCount} Prozesse)`}
+                          style={styles.killButton}
+                          onPress={() => openTreeKill(instance)}
+                        >
+                          <Text style={styles.killButtonText}>Beenden</Text>
+                        </Pressable>
                       ) : null}
                       {isHost || instance.hostKey !== "local" ? null : (
                         <Pressable
@@ -687,6 +818,103 @@ export function MonitorScreen({ theme, layout, navigation }: PluginScreenProps) 
         ) : null}
         {closeError ? <Text style={styles.mutedText}>Close failed: {closeError}</Text> : null}
       </ScrollView>
+      {killDialog ? (
+        <View style={styles.overlay}>
+          <View style={styles.dialog}>
+            <View style={styles.dialogHeader}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.dialogTitle} numberOfLines={2}>
+                  {killDialog.title}
+                </Text>
+                <Text style={styles.dialogMeta}>
+                  {`${dialogTargets.length} Bäume · ${formatBytes(dialogTotalMemory)} · ausgewählt ${dialogSelected.length} (${formatBytes(dialogSelectedMemory)})`}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Dialog schließen"
+                style={styles.dialogClose}
+                onPress={closeKillDialog}
+              >
+                <Text style={styles.dialogCloseText}>×</Text>
+              </Pressable>
+            </View>
+            <ScrollView style={styles.targetList}>
+              {dialogTargets.map((target) => {
+                const selected = selectedTargets.has(target.key);
+                const remaining = killResult
+                  ? target.pids.filter((pid) => killResult.remaining.includes(pid)).length
+                  : null;
+                return (
+                  <Pressable
+                    key={target.key}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: selected }}
+                    style={styles.targetRow}
+                    onPress={() => toggleTarget(target.key)}
+                  >
+                    <Text style={styles.checkbox}>{selected ? "☑" : "☐"}</Text>
+                    <View style={styles.targetBody}>
+                      <Text style={styles.targetName} numberOfLines={1}>
+                        {target.name}
+                      </Text>
+                      <Text style={styles.targetMeta}>
+                        {`${target.processCount} Prozesse · ${formatBytes(target.memory)}`}
+                      </Text>
+                      <Text style={styles.targetProcs} numberOfLines={1}>
+                        {target.processes
+                          .slice(0, 3)
+                          .map((proc) => `${proc.name}:${proc.pid}`)
+                          .join(" · ")}
+                      </Text>
+                      {remaining != null ? (
+                        <Text style={remaining === 0 ? styles.targetDone : styles.targetAlive}>
+                          {remaining === 0
+                            ? "beendet"
+                            : `${remaining} von ${target.processCount} noch aktiv`}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            {killError ? <Text style={styles.dialogError}>{killError}</Text> : null}
+            {killResult ? (
+              <Text style={styles.dialogResult}>
+                {`Beendet: ${killResult.requested - killResult.remaining.length} / ${killResult.requested}`}
+                {killResult.remaining.length > 0
+                  ? ` · noch aktiv: ${killResult.remaining.length}`
+                  : ""}
+                {killResult.error ? ` · ${killResult.error}` : ""}
+              </Text>
+            ) : null}
+            <View style={styles.dialogActions}>
+              <Pressable
+                style={styles.dialogCancel}
+                disabled={killing}
+                onPress={closeKillDialog}
+              >
+                <Text style={styles.dialogCancelText}>Schließen</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.dialogKill,
+                  killing || dialogSelected.length === 0 ? styles.dialogKillDisabled : null,
+                ]}
+                disabled={killing || dialogSelected.length === 0}
+                onPress={() => void confirmKill()}
+              >
+                <Text style={styles.dialogKillText}>
+                  {killing
+                    ? "Beende…"
+                    : `Beenden (${dialogSelected.length}${dialogSelectedPids > 0 ? `, ${dialogSelectedPids} PIDs` : ""})`}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
