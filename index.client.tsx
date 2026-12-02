@@ -1,4 +1,8 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginSidebarItemProps,
+  PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -7,7 +11,13 @@ import { Text } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
-function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+let pluginClient: PluginClientContext | null = null;
+
+function MonitorPanel({ theme, layout, navigation }: PluginWorkspacePanelProps) {
+  return <MonitorScreen theme={theme} layout={layout} navigation={navigation} dense />;
+}
+
+function MonitorItem({ theme }: PluginSidebarItemProps) {
   const paseo = usePaseo();
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
@@ -116,33 +126,61 @@ function MonitorItem({ currentScreen, openScreen, theme }: PluginSidebarItemProp
       : commitRatio != null && commitRatio >= 0.75
         ? theme.colors.statusWarning
         : theme.colors.foregroundMuted;
+  const openMonitor = async () => {
+    try {
+      const workspaces = await paseo.workspaces.list();
+      const workspace = [...workspaces.entries].sort((a, b) =>
+        (b.activityAt ?? "").localeCompare(a.activityAt ?? ""),
+      )[0];
+      if (workspace && pluginClient) {
+        pluginClient.openPanel("monitor-panel", {
+          workspaceId: workspace.id,
+          location: "explorer",
+        });
+        return;
+      }
+      console.error("Speicherlast: no workspace available for the Explorer panel");
+    } catch (error) {
+      console.error("Speicherlast could not open the Explorer panel", error);
+    }
+  };
+
   return (
     <SidebarRow
       icon="Activity"
-      label="Agent instances"
-      active={currentScreen?.screenId === "monitor"}
+      label="Speicherlast"
       trailing={
         <Text style={{ color: summaryColor, fontSize: 11, fontVariant: ["tabular-nums"] }}>
           {summary}
         </Text>
       }
-      onPress={() => openScreen({ screenId: "monitor" })}
+      onPress={() => void openMonitor()}
     />
   );
 }
 
 export default function contribute(client: PluginClientContext) {
-  client.addScreen({ id: "monitor", title: "Agent processes", Component: MonitorScreen });
-  client.addSidebarFooterItem({ id: "monitor", title: "Agent instances monitor", Component: MonitorItem });
-  client.addCommandCenterItem({
-    id: "open-monitor",
-    title: "Open Agent process monitor",
+  pluginClient = client;
+  client.addWorkspacePanel({
+    id: "monitor-panel",
+    title: "Speicherlast",
     icon: "Activity",
-    keywords: ["agent", "devin", "claude", "codex", "process", "memory", "monitor", "cli"],
-    context: "global",
-    onSelect({ openScreen }) {
-      openScreen({ screenId: "monitor" });
+    locations: ["explorer"],
+    context: "workspace",
+    Component: MonitorPanel,
+  });
+  client.addSidebarFooterItem({ id: "monitor", title: "Speicherlast", Component: MonitorItem });
+  client.addCommandCenterItem({
+    id: "open-monitor-panel",
+    title: "Speicherlast im Explorer öffnen",
+    icon: "Activity",
+    keywords: ["memory", "prozesse", "paseo", "opencode", "explorer", "sidebar"],
+    context: "workspace",
+    onSelect({ openPanel }) {
+      openPanel("monitor-panel", { location: "explorer" });
     },
   });
-  return () => {};
+  return () => {
+    pluginClient = null;
+  };
 }
