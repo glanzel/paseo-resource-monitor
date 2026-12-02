@@ -1,7 +1,7 @@
 import type {
   PluginClientContext,
+  PluginPopoverProps,
   PluginSidebarItemProps,
-  PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
@@ -11,13 +11,11 @@ import { Text } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
-let pluginClient: PluginClientContext | null = null;
-
-function MonitorPanel({ theme, layout, navigation }: PluginWorkspacePanelProps) {
-  return <MonitorScreen theme={theme} layout={layout} navigation={navigation} dense />;
+function MonitorPopover({ theme, layout, close }: PluginPopoverProps) {
+  return <MonitorScreen theme={theme} layout={layout} dense popover onClose={close} />;
 }
 
-function MonitorItem({ theme }: PluginSidebarItemProps) {
+function MonitorItem({ openPopover, theme }: PluginSidebarItemProps) {
   const paseo = usePaseo();
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
@@ -126,25 +124,6 @@ function MonitorItem({ theme }: PluginSidebarItemProps) {
       : commitRatio != null && commitRatio >= 0.75
         ? theme.colors.statusWarning
         : theme.colors.foregroundMuted;
-  const openMonitor = async () => {
-    try {
-      const workspaces = await paseo.workspaces.list();
-      const workspace = [...workspaces.entries].sort((a, b) =>
-        (b.activityAt ?? "").localeCompare(a.activityAt ?? ""),
-      )[0];
-      if (workspace && pluginClient) {
-        pluginClient.openPanel("monitor-panel", {
-          workspaceId: workspace.id,
-          location: "explorer",
-        });
-        return;
-      }
-      console.error("Speicherlast: no workspace available for the Explorer panel");
-    } catch (error) {
-      console.error("Speicherlast could not open the Explorer panel", error);
-    }
-  };
-
   return (
     <SidebarRow
       icon="Activity"
@@ -154,33 +133,12 @@ function MonitorItem({ theme }: PluginSidebarItemProps) {
           {summary}
         </Text>
       }
-      onPress={() => void openMonitor()}
+      onPress={() => openPopover(MonitorPopover)}
     />
   );
 }
 
 export default function contribute(client: PluginClientContext) {
-  pluginClient = client;
-  client.addWorkspacePanel({
-    id: "monitor-panel",
-    title: "Speicherlast",
-    icon: "Activity",
-    locations: ["explorer"],
-    context: "workspace",
-    Component: MonitorPanel,
-  });
   client.addSidebarFooterItem({ id: "monitor", title: "Speicherlast", Component: MonitorItem });
-  client.addCommandCenterItem({
-    id: "open-monitor-panel",
-    title: "Speicherlast im Explorer öffnen",
-    icon: "Activity",
-    keywords: ["memory", "prozesse", "paseo", "opencode", "explorer", "sidebar"],
-    context: "workspace",
-    onSelect({ openPanel }) {
-      openPanel("monitor-panel", { location: "explorer" });
-    },
-  });
-  return () => {
-    pluginClient = null;
-  };
+  return () => {};
 }

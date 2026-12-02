@@ -67,6 +67,7 @@ function formatLastUsed(iso: string): string | null {
 type MonitorScreenProps = Pick<PluginScreenProps, "theme" | "layout" | "navigation"> & {
   dense?: boolean;
   onClose?: () => void;
+  popover?: boolean;
 };
 
 type KillTarget = {
@@ -100,6 +101,7 @@ export function MonitorScreen({
   navigation,
   dense = false,
   onClose,
+  popover = false,
 }: MonitorScreenProps) {
   const snapshot = useRpc(monitorSnapshot);
   const closeAgent = useRpc(monitorCloseAgent);
@@ -289,8 +291,9 @@ export function MonitorScreen({
     () => ({
       screen: {
         flex: 1,
-        padding: compact ? 16 : 24,
-        gap: compact ? 10 : 14,
+        ...(popover ? { height: "100%" as const, minHeight: 480 } : {}),
+        padding: popover ? 10 : compact ? 16 : 24,
+        gap: popover ? 8 : compact ? 10 : 14,
         backgroundColor: theme.colors.surface0,
       },
       topBar: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
@@ -469,7 +472,7 @@ export function MonitorScreen({
       dialogKillText: { color: "#fff", fontSize: 11, fontWeight: "700" as const },
       mutedText: { color: theme.colors.foregroundMuted, fontSize: 12 },
     }),
-    [theme, compact],
+    [theme, compact, popover],
   );
 
   const statusSummary = data?.agents
