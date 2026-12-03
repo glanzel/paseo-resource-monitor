@@ -1,4 +1,5 @@
 import type {
+  PluginButtonRegistration,
   PluginClientContext,
   PluginSidebarItemProps,
   PluginWorkspacePanelProps,
@@ -161,6 +162,53 @@ function MonitorItem({ theme }: PluginSidebarItemProps) {
 
 export default function contribute(client: PluginClientContext) {
   pluginClient = client;
+  const headerButtons = new Map<string, PluginButtonRegistration>();
+  const registerHeaderButton = (workspaceId: string) => {
+    if (headerButtons.has(workspaceId)) return;
+    headerButtons.set(
+      workspaceId,
+      client.addHeaderButton({
+        id: "monitor-header",
+        workspaceId,
+        button: {
+          title: "Speicherlast",
+          icon: "Activity",
+          behavior: {
+            kind: "action",
+            onPress() {
+              client.openPanel("monitor-panel", {
+                workspaceId,
+                location: "explorer",
+              });
+            },
+          },
+        },
+      }),
+    );
+  };
+  let releaseWorkspaceSubscription: (() => Promise<void>) | null = null;
+  void client.paseo.workspaces
+    .list({ subscribe: {} })
+    .then(({ entries, subscription }) => {
+      for (const workspace of entries) registerHeaderButton(workspace.id);
+      if (!subscription) return;
+      releaseWorkspaceSubscription = () => subscription.release();
+      subscription.subscribe({
+        snapshot: ({ entries: next }) => {
+          for (const workspace of next) registerHeaderButton(workspace.id);
+        },
+        update: (message) => {
+          if (message.type !== "workspace_update") return;
+          if (message.payload.kind === "upsert") {
+            registerHeaderButton(message.payload.workspace.id);
+          }
+        },
+        error: (error) => console.error("Speicherlast workspace subscription failed", error),
+      });
+    })
+    .catch((error) =>
+      console.error("Speicherlast could not register workspace header buttons", error),
+    );
   client.addWorkspacePanel({
     id: "monitor-panel",
     title: "Speicherlast",
@@ -181,6 +229,9 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   return () => {
+    for (const button of headerButtons.values()) button.remove();
+    headerButtons.clear();
+    if (releaseWorkspaceSubscription) void releaseWorkspaceSubscription();
     pluginClient = null;
   };
 }
