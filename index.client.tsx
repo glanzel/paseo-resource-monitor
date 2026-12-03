@@ -3,7 +3,7 @@ import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Modal, Pressable, Text, useWindowDimensions, View } from "react-native";
+import { Modal, Text, useWindowDimensions, View } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
@@ -129,7 +129,7 @@ function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
             {summary}
           </Text>
         }
-        onPress={() => setOpen(true)}
+        onPress={() => setOpen((value) => !value)}
       />
       <Modal
         visible={open}
@@ -137,13 +137,7 @@ function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
         animationType="fade"
         onRequestClose={() => setOpen(false)}
       >
-        <View style={{ flex: 1, flexDirection: "row" }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Speicherlast schließen"
-            style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.18)" }}
-            onPress={() => setOpen(false)}
-          />
+        <View pointerEvents="box-none" style={{ flex: 1, alignItems: "flex-end" }}>
           <View
             style={{
               width: panelWidth,
