@@ -3,12 +3,14 @@ import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Modal, Text, View } from "react-native";
+import { Modal, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
 function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
   const paseo = usePaseo();
+  const window = useWindowDimensions();
+  const panelWidth = Math.max(360, Math.round(window.width / 3));
   const [open, setOpen] = useState(false);
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
@@ -131,16 +133,33 @@ function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
       />
       <Modal
         visible={open}
+        transparent
         animationType="fade"
         onRequestClose={() => setOpen(false)}
       >
-        <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-          <MonitorScreen
-            theme={theme}
-            layout={layout}
-            dense
-            onClose={() => setOpen(false)}
+        <View style={{ flex: 1, flexDirection: "row" }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Speicherlast schließen"
+            style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.18)" }}
+            onPress={() => setOpen(false)}
           />
+          <View
+            style={{
+              width: panelWidth,
+              height: "100%",
+              backgroundColor: theme.colors.surface0,
+              borderLeftWidth: 1,
+              borderLeftColor: theme.colors.border,
+            }}
+          >
+            <MonitorScreen
+              theme={theme}
+              layout={layout}
+              dense
+              onClose={() => setOpen(false)}
+            />
+          </View>
         </View>
       </Modal>
     </>
