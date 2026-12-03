@@ -2,15 +2,36 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
-import { Modal, Text, useWindowDimensions, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Modal, PanResponder, Text, useWindowDimensions, View } from "react-native";
 import { formatMb, MONITOR_QUERY_KEY, MonitorScreen } from "./client/monitor";
 import { monitorSnapshot } from "./shared/monitor";
 
 function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
   const paseo = usePaseo();
   const window = useWindowDimensions();
-  const panelWidth = Math.max(360, Math.round(window.width / 3));
+  const [panelWidth, setPanelWidth] = useState(() =>
+    Math.max(360, Math.round(window.width / 3)),
+  );
+  const panelWidthRef = useRef(panelWidth);
+  panelWidthRef.current = panelWidth;
+  const dragStartWidth = useRef(panelWidth);
+  const clampWidth = (value: number) =>
+    Math.min(Math.max(value, 320), Math.max(320, window.width - 80));
+  const resizeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: () => {
+          dragStartWidth.current = panelWidthRef.current;
+        },
+        onPanResponderMove: (_event, gesture) => {
+          setPanelWidth(clampWidth(dragStartWidth.current - gesture.dx));
+        },
+      }),
+    [window.width],
+  );
   const [open, setOpen] = useState(false);
   const snapshot = useRpc(monitorSnapshot);
   const query = useQuery({
@@ -142,17 +163,41 @@ function MonitorItem({ theme, layout }: PluginSidebarItemProps) {
             style={{
               width: panelWidth,
               height: "100%",
+              flexDirection: "row",
               backgroundColor: theme.colors.surface0,
               borderLeftWidth: 1,
               borderLeftColor: theme.colors.border,
             }}
           >
-            <MonitorScreen
-              theme={theme}
-              layout={layout}
-              dense
-              onClose={() => setOpen(false)}
-            />
+            <View
+              {...resizeResponder.panHandlers}
+              accessible
+              accessibilityLabel="Breite der Speicherlast anpassen"
+              style={{
+                width: 10,
+                height: "100%",
+                backgroundColor: theme.colors.surface2,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <View
+                style={{
+                  width: 2,
+                  height: 44,
+                  borderRadius: 1,
+                  backgroundColor: theme.colors.foregroundMuted,
+                }}
+              />
+            </View>
+            <View style={{ flex: 1, height: "100%" }}>
+              <MonitorScreen
+                theme={theme}
+                layout={layout}
+                dense
+                onClose={() => setOpen(false)}
+              />
+            </View>
           </View>
         </View>
       </Modal>
