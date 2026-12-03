@@ -1,5 +1,6 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
@@ -12,18 +13,16 @@ import {
 
 export const MONITOR_QUERY_KEY = ["agent-cli-monitor.snapshot"];
 
-// Keep rows compact enough that the whole overview fits on one page.
-const TOP_PROCESSES = 3;
-
-// Below this size the child-process breakdown is more noise than signal, and
-// single-process rows would just repeat their own name.
-const SUBPROCESS_MIN_BYTES = 150 * 1048576;
-
-// Tiny helper processes are not worth a line in the breakdown.
-const PROCESS_MIN_BYTES = 8 * 1048576;
-
 // Idle rows past this threshold (and not running) are flagged as safe to close.
 const IDLE_CLOSE_HOURS = 12;
+
+// Subprocesses older than this can be reclaimed first, before touching any
+// process that was started recently.
+const OLD_PROCESS_HOURS = 4;
+
+// Host rows whose subprocess breakdown is open by default, because their size
+// is otherwise unexplained in the overview.
+const DEFAULT_EXPANDED_ROLES = new Set(["paseo-daemon", "opencode-server", "opencode"]);
 
 export function formatMb(bytes: number): string {
   return (bytes / 1048576).toFixed(0);
@@ -69,6 +68,93 @@ type MonitorScreenProps = Pick<PluginScreenProps, "theme" | "layout" | "navigati
   onClose?: () => void;
 };
 
+type Instance = MonitorSnapshot["instances"][number];
+type InstanceProcess = Instance["processes"][number];
+type Theme = MonitorScreenProps["theme"];
+
+// Lucide's default stroke is 2; these controls are smaller, so a thicker
+// stroke keeps them legible at 10 px.
+function killIconSvg(kind: "trash" | "timer", color: string): string {
+  const attrs = `xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"`;
+  if (kind === "timer") {
+    return `<svg ${attrs}><path d="M10 2h4"/><path d="M12 14v-4"/><path d="M4.6 11a8 8 0 0 0 7.8 7 8 8 0 0 0 3.6-.8"/><path d="M7.4 7.4a8 8 0 0 1 10.9 3.7"/><path d="m2 2 20 20"/></svg>`;
+  }
+  return `<svg ${attrs}><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>`;
+}
+
+function KillIconButton({
+  theme,
+  tooltip,
+  tone,
+  count,
+  disabled,
+  onPress,
+}: {
+  theme: Theme;
+  tooltip: string;
+  tone: "danger" | "warning";
+  count?: number;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const color =
+    tone === "warning" ? theme.colors.statusWarning : theme.colors.statusDanger;
+  return (
+    <View style={{ position: "relative", zIndex: hovered ? 20 : 1 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={tooltip}
+        disabled={disabled}
+        onPress={onPress}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        style={{
+          height: 16,
+          minWidth: 16,
+          paddingHorizontal: count != null ? 4 : 0,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 2,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: color,
+          opacity: disabled ? 0.4 : 1,
+        }}
+      >
+        <Icon
+          icon={{ svg: killIconSvg(tone === "warning" ? "timer" : "trash", color) }}
+          size={9}
+          color={color}
+        />
+        {count != null ? (
+          <Text style={{ color, fontSize: 9, fontWeight: "600" }}>{count}</Text>
+        ) : null}
+      </Pressable>
+      {hovered ? (
+        <View
+          style={{
+            position: "absolute",
+            bottom: 20,
+            right: 0,
+            maxWidth: 220,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+            zIndex: 30,
+          }}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 10 }}>{tooltip}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 type KillTarget = {
   key: string;
   hostKey: string;
@@ -76,8 +162,20 @@ type KillTarget = {
   memory: number;
   processCount: number;
   pids: number[];
-  processes: MonitorSnapshot["instances"][number]["processes"];
+  processes: InstanceProcess[];
 };
+
+function isOldProcess(proc: InstanceProcess): boolean {
+  if (!proc.startedAt) return false;
+  const started = Date.parse(proc.startedAt);
+  if (Number.isNaN(started)) return false;
+  return Date.now() - started >= OLD_PROCESS_HOURS * 3600000;
+}
+
+/** PIDs of processes that have been running longer than OLD_PROCESS_HOURS. */
+function oldPidsOf(instance: Instance): number[] {
+  return instance.processes.filter(isOldProcess).map((proc) => proc.pid);
+}
 
 type KillDialogState = {
   hostKey: string;
@@ -85,6 +183,8 @@ type KillDialogState = {
   title: string;
   targets: KillTarget[];
   scope: "leftovers" | "tree";
+  /** The dialog was opened for the old subset of a tree; refresh keeps only old PIDs. */
+  oldOnly?: boolean;
 };
 
 type KillResult = {
@@ -154,15 +254,18 @@ export function MonitorScreen({
       .finally(() => setClosingAgentId(null));
   };
 
-  const toTarget = (instance: MonitorSnapshot["instances"][number]): KillTarget => ({
-    key: instance.agentId,
-    hostKey: instance.hostKey,
-    name: instance.name,
-    memory: instance.totalRssBytes,
-    processCount: instance.processCount,
-    pids: instance.processes.map((proc) => proc.pid),
-    processes: instance.processes,
-  });
+  const toTarget = (instance: Instance, pids?: number[]): KillTarget => {
+    const selected = pids ? instance.processes.filter((proc) => pids.includes(proc.pid)) : instance.processes;
+    return {
+      key: instance.agentId,
+      hostKey: instance.hostKey,
+      name: instance.name,
+      memory: selected.reduce((sum, proc) => sum + proc.rssBytes, 0),
+      processCount: selected.length,
+      pids: selected.map((proc) => proc.pid),
+      processes: selected,
+    };
+  };
 
   const openKillDialog = (
     hostKey: string,
@@ -170,9 +273,10 @@ export function MonitorScreen({
     title: string,
     targets: KillTarget[],
     scope: "leftovers" | "tree",
+    oldOnly = false,
   ) => {
     if (targets.length === 0) return;
-    setKillDialog({ hostKey, hostLabel, title, targets, scope });
+    setKillDialog({ hostKey, hostLabel, title, targets, scope, oldOnly });
     setSelectedTargets(new Set(targets.map((target) => target.key)));
     setKillResult(null);
     setKillError(null);
@@ -186,18 +290,21 @@ export function MonitorScreen({
     const targets = host.sections
       .flatMap((section) => section.instances)
       .filter((instance) => instance.agentId.includes(":leftover:"))
-      .map(toTarget);
+      .map((instance) => toTarget(instance));
     openKillDialog(host.key, host.label, `Leftovers · ${host.label}`, targets, "leftovers");
   };
 
-  const openTreeKill = (instance: MonitorSnapshot["instances"][number]) =>
+  const openTreeKill = (instance: Instance, pids?: number[]) => {
+    const old = pids != null;
     openKillDialog(
       instance.hostKey,
       instance.hostLabel,
-      `Prozesse beenden · ${instance.name}`,
-      [toTarget(instance)],
+      old ? `Alte Prozesse beenden · ${instance.name}` : `Prozesse beenden · ${instance.name}`,
+      [toTarget(instance, pids)],
       "tree",
+      old,
     );
+  };
 
   const toggleTarget = (key: string) => {
     setSelectedTargets((previous) => {
@@ -242,13 +349,31 @@ export function MonitorScreen({
             (instance) =>
               instance.hostKey === killDialog.hostKey && instance.agentId.includes(":leftover:"),
           )
-          .map(toTarget);
+          .map((instance) => toTarget(instance));
         setKillDialog({
           ...killDialog,
           title: `Leftovers · ${killDialog.hostLabel}`,
           targets: newTargets,
         });
         setSelectedTargets(new Set(newTargets.map((target) => target.key)));
+      } else {
+        const key = killDialog.targets[0]?.key;
+        const next = key
+          ? (refreshed.data?.instances ?? []).find((instance) => instance.agentId === key)
+          : undefined;
+        const remainingPids = next
+          ? killDialog.oldOnly
+            ? oldPidsOf(next)
+            : next.processes.map((proc) => proc.pid)
+          : [];
+        if (remainingPids.length === 0 && killDialog.oldOnly) {
+          setKillDialog(null);
+        } else {
+          const newTargets =
+            next && remainingPids.length > 0 ? [toTarget(next, remainingPids)] : [];
+          setKillDialog({ ...killDialog, targets: newTargets });
+          setSelectedTargets(new Set(newTargets.map((target) => target.key)));
+        }
       }
     } catch (error) {
       setKillError(error instanceof Error ? error.message : String(error));
@@ -267,7 +392,7 @@ export function MonitorScreen({
           (instance) =>
             instance.hostKey === killDialog.hostKey && instance.agentId.includes(":leftover:"),
         )
-        .map(toTarget);
+        .map((instance) => toTarget(instance));
       setKillDialog({
         ...killDialog,
         title: `Leftovers · ${killDialog.hostLabel}`,
@@ -277,7 +402,9 @@ export function MonitorScreen({
     } else {
       const key = killDialog.targets[0]?.key;
       const next = key ? instances.find((instance) => instance.agentId === key) : undefined;
-      const newTargets = next ? [toTarget(next)] : [];
+      const newTargets = next
+        ? [toTarget(next, killDialog.oldOnly ? oldPidsOf(next) : undefined)]
+        : [];
       setKillDialog({ ...killDialog, targets: newTargets });
       setSelectedTargets(new Set(newTargets.map((target) => target.key)));
     }
@@ -375,18 +502,8 @@ export function MonitorScreen({
         textAlign: "right" as const,
         fontVariant: ["tabular-nums" as const],
       },
-      killButton: {
-        paddingHorizontal: 7,
-        paddingVertical: 2,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: theme.colors.statusDanger,
-      },
-      killButtonText: { color: theme.colors.statusDanger, fontSize: 10 },
-      confirmRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6 },
-      confirmText: { color: theme.colors.statusDanger, fontSize: 10 },
-      confirmYes: { color: theme.colors.statusDanger, fontSize: 10, fontWeight: "700" as const },
-      confirmNo: { color: theme.colors.foregroundMuted, fontSize: 10 },
+      processToggle: { paddingHorizontal: 4, paddingVertical: 1 },
+      processToggleText: { color: theme.colors.foregroundMuted, fontSize: 10 },
       closeButton: {
         paddingHorizontal: 8,
         paddingVertical: 3,
@@ -482,6 +599,7 @@ export function MonitorScreen({
   // Paseo UI, Paseo daemon, opencode and ocserve. Sections are collapsible so
   // the whole overview fits on one page.
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
+  const [expandedProcesses, setExpandedProcesses] = useState<Record<string, boolean>>({});
   const groups = useMemo(() => {
     type Instances = MonitorSnapshot["instances"];
     type Section = {
@@ -681,14 +799,13 @@ export function MonitorScreen({
                   </View>
                 </Pressable>
                 {host.leftoverTrees > 0 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Show ${host.leftoverTrees} leftover groups on ${host.label}`}
-                    style={styles.killButton}
+                  <KillIconButton
+                    theme={theme}
+                    tone="danger"
+                    count={host.leftoverTrees}
+                    tooltip={`${host.leftoverTrees} Leftover-Gruppe${host.leftoverTrees === 1 ? "" : "n"} auf ${host.label} anzeigen`}
                     onPress={() => openHostLeftovers(host)}
-                  >
-                    <Text style={styles.killButtonText}>Leftovers {host.leftoverTrees}</Text>
-                  </Pressable>
+                  />
                 ) : null}
               </View>
               <View style={styles.hostBarTrack}>
@@ -770,16 +887,17 @@ export function MonitorScreen({
                   metaParts.push(instance.agentId.slice(0, 7));
                   if (instance.agentCwd) metaParts.push(instance.agentCwd);
                 }
-                // Agent and subprocess rows are the interesting ones even when
-                // the tree is small, so the 150 MB cutoff only applies to the
-                // named Paseo/opencode/ocserve components.
-                const showProcesses =
-                  instance.processCount > 1 &&
-                  (instance.kind === "agent" || isTree || instance.totalRssBytes >= SUBPROCESS_MIN_BYTES);
-                const visibleProcesses = instance.processes.filter(
-                  (proc) => proc.rssBytes >= PROCESS_MIN_BYTES,
-                );
-                const topProcesses = showProcesses ? visibleProcesses.slice(0, TOP_PROCESSES) : [];
+                // Subprocess breakdown is collapsed by default; the Paseo
+                // daemon and opencode servers are expanded so their size is
+                // explained without a click.
+                const role = isHost ? instance.agentId.split(":").pop() ?? "" : "";
+                const expandable = instance.processCount > 1;
+                const defaultProcessExpanded =
+                  expandable && isHost && DEFAULT_EXPANDED_ROLES.has(role);
+                const processExpanded =
+                  expandedProcesses[instance.agentId] ?? defaultProcessExpanded;
+                const oldPids = isTree ? oldPidsOf(instance) : [];
+                const hasOld = oldPids.length > 0;
                 const canOpenAgent =
                   !isHost && instance.hostKey === "local" && Boolean(navigation?.openAgent);
                 const sessionTitle = (
@@ -787,6 +905,32 @@ export function MonitorScreen({
                     {sessionLabel}
                   </Text>
                 );
+                const showProcessToggle = expandable;
+                const killIcon = isTree ? (
+                  hasOld ? (
+                    <KillIconButton
+                      theme={theme}
+                      tone="warning"
+                      tooltip={`${oldPids.length} alte Prozesse von ${instance.name} beenden`}
+                      onPress={() => openTreeKill(instance, oldPids)}
+                    />
+                  ) : (
+                    <KillIconButton
+                      theme={theme}
+                      tone="danger"
+                      tooltip={`${instance.name} beenden (${instance.processCount} Prozesse)`}
+                      onPress={() => openTreeKill(instance)}
+                    />
+                  )
+                ) : isLeftover && !isHost && instance.hostKey === "local" ? (
+                  <KillIconButton
+                    theme={theme}
+                    tone="danger"
+                    tooltip={`Leftover-Prozesse von ${agentLabel} beenden`}
+                    disabled={closingAgentId === instance.agentId}
+                    onPress={() => handleClose(instance.agentId)}
+                  />
+                ) : null;
                 return (
                   <View key={instance.agentId} style={styles.instanceBlock}>
                     <View style={styles.titleRow}>
@@ -802,6 +946,7 @@ export function MonitorScreen({
                       ) : (
                         <View style={styles.titleBlock}>{sessionTitle}</View>
                       )}
+                      {killIcon}
                       <Text style={styles.mem}>
                         {instance.totalPrivateBytes != null ? (
                           <>
@@ -822,49 +967,52 @@ export function MonitorScreen({
                       ) : canClose ? (
                         <Text style={styles.idleBadge}>safe to close</Text>
                       ) : null}
-                      {isTree ? (
+                      {isHost || instance.hostKey !== "local" || isLeftover ? null : (
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={`Beende ${instance.name} (${instance.processCount} Prozesse)`}
-                          style={styles.killButton}
-                          onPress={() => openTreeKill(instance)}
-                        >
-                          <Text style={styles.killButtonText}>Beenden</Text>
-                        </Pressable>
-                      ) : null}
-                      {isHost || instance.hostKey !== "local" ? null : (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            isLeftover
-                              ? `Kill leftover processes for ${agentLabel}`
-                              : `Close agent ${agentLabel}`
-                          }
+                          accessibilityLabel={`Close agent ${agentLabel}`}
                           disabled={closingAgentId === instance.agentId}
                           style={[styles.closeButton, canClose ? styles.closeButtonIdle : null]}
                           onPress={() => handleClose(instance.agentId)}
                         >
                           <Text style={[styles.closeButtonText, canClose ? styles.closeButtonIdleText : null]}>
-                            {closingAgentId === instance.agentId
-                              ? "…"
-                              : isLeftover
-                                ? "Kill leftovers"
-                                : "Close agent"}
+                            {closingAgentId === instance.agentId ? "…" : "Close agent"}
                           </Text>
                         </Pressable>
                       )}
+                      {showProcessToggle ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            processExpanded ? "Subprozesse ausblenden" : "Alle Subprozesse anzeigen"
+                          }
+                          style={styles.processToggle}
+                          onPress={() =>
+                            setExpandedProcesses((previous) => ({
+                              ...previous,
+                              [instance.agentId]: !processExpanded,
+                            }))
+                          }
+                        >
+                          <Text style={styles.processToggleText}>
+                            {`${processExpanded ? "▾" : "▸"} ${instance.processCount}`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
-                    {topProcesses.map((proc) => (
-                      <Text key={proc.pid} style={styles.processRow} numberOfLines={1}>
-                        {proc.pid === instance.pid ? "▸" : "·"} {proc.name} {proc.pid} {formatMb(proc.rssBytes)} MB
-                      </Text>
-                    ))}
-                    {showProcesses && visibleProcesses.length > topProcesses.length ? (
-                      <Text style={styles.processRow} numberOfLines={1}>
-                        … {visibleProcesses.length - topProcesses.length} more{" "}
-                        {visibleProcesses.length - topProcesses.length === 1 ? "process" : "processes"}
-                      </Text>
-                    ) : null}
+                    {processExpanded
+                      ? instance.processes.map((proc) => {
+                          const procAge = proc.startedAt ? formatAge(proc.startedAt) : null;
+                          return (
+                            <Text key={proc.pid} style={styles.processRow} numberOfLines={1}>
+                              {proc.pid === instance.pid ? "▸" : "·"} {proc.name} {proc.pid}{" "}
+                              {formatMb(proc.rssBytes)} MB
+                              {procAge ? ` · ${procAge}` : ""}
+                              {isHost && proc.command ? ` · ${proc.command}` : ""}
+                            </Text>
+                          );
+                        })
+                      : null}
                   </View>
                 );
                       })

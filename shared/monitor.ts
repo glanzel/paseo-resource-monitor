@@ -7,6 +7,7 @@ const instanceProcess = z.object({
   rssBytes: z.number(),
   privateBytes: z.number().nullable(),
   command: z.string(),
+  startedAt: z.string().nullable(),
 });
 
 const agentSession = z.object({

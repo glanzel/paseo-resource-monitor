@@ -12,6 +12,7 @@ const REMOTE_SCAN_SCRIPT = String.raw`
 import base64, json, os, time, zlib
 
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 def read(path, mode="r"):
     try:
@@ -19,6 +20,12 @@ def read(path, mode="r"):
             return handle.read()
     except Exception:
         return None
+
+uptime_raw = read("/proc/uptime") or ""
+try:
+    boot_uptime = float(uptime_raw.split()[0])
+except Exception:
+    boot_uptime = None
 
 processes = []
 for entry in os.listdir("/proc"):
@@ -39,8 +46,18 @@ for entry in os.listdir("/proc"):
     try:
         ppid = int(rest[1])
         rss_bytes = int(rest[21]) * PAGE_SIZE
+        start_ticks = int(rest[19])
     except ValueError:
         continue
+    started_at = None
+    if boot_uptime is not None:
+        try:
+            started_at = time.strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z",
+                time.gmtime(time.time() - max(boot_uptime - start_ticks / CLK_TCK, 0)),
+            )
+        except Exception:
+            started_at = None
     raw_cmd = read("/proc/%d/cmdline" % pid, "rb") or b""
     command = raw_cmd.replace(b"\0", b" ").strip().decode("utf-8", "replace")
     agent_id = None
@@ -61,6 +78,7 @@ for entry in os.listdir("/proc"):
         "name": name,
         "rssBytes": rss_bytes,
         "command": command,
+        "startedAt": started_at,
         "agentId": agent_id,
         "agentCwd": agent_cwd,
         "paseoRelated": paseo_related,
@@ -144,7 +162,7 @@ function parseScan(text: string): RawProcess[] {
       rssBytes: typeof item.rssBytes === "number" ? item.rssBytes : 0,
       privateBytes: null,
       command: typeof item.command === "string" ? item.command : "",
-      startedAt: null,
+      startedAt: typeof item.startedAt === "string" ? item.startedAt : null,
       agentId: typeof item.agentId === "string" ? item.agentId : null,
       agentCwd: typeof item.agentCwd === "string" ? item.agentCwd : null,
       paseoRelated: item.paseoRelated === true,
