@@ -19,6 +19,7 @@ export interface InstanceProcess {
   rssBytes: number;
   privateBytes: number | null;
   command: string;
+  startedAt: string | null;
 }
 
 // One row per agent. An agent owns every process carrying its PASEO_AGENT_ID
@@ -424,6 +425,7 @@ function addProcess(instance: AgentCliInstance, proc: RawProcess): void {
     rssBytes: proc.rssBytes,
     privateBytes: proc.privateBytes,
     command: truncate(proc.command, 240),
+    startedAt: proc.startedAt,
   });
   instance.processCount += 1;
   instance.totalRssBytes += proc.rssBytes;
